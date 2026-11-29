@@ -27,14 +27,38 @@ function fixture(t) {
   git(repo, 'checkout', '-q', '--detach', base);
   const upstream = commit({ 'service/new.js': 'upstream\n', 'native/appinfo.json': '{"version":"1.1.0"}', 'service/package.json': '{"version":"1.1.0"}' }, 'release');
   git(repo, 'tag', 'v1.1.0');
-  const options = { repo, destination: path.join(dir, 'candidate'), base, source, upstream: 'v1.1.0', version: '1.1.0', sourceRepository: 'MoBluey/home-plus', upstreamRepository: 'pbalazaar/home-plus' };
+  const options = { repo, destination: path.join(dir, 'candidate'), source, upstream: 'v1.1.0', version: '1.1.0', sourceRepository: 'MoBluey/home-plus', upstreamRepository: 'pbalazaar/home-plus' };
   return { dir, repo, base, source, upstream, commit, options };
+}
+function crissCrossFixture(t, conflict) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-fork-criss-cross-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repo = path.join(dir, 'repo'); fs.mkdirSync(repo);
+  git(repo, 'init', '-q'); git(repo, 'config', 'user.email', '[EMAIL_3gnlqk]'); git(repo, 'config', 'user.name', 'Fixture');
+  function commit(files, message) {
+    for (const [name, value] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(repo, name)), { recursive: true }); fs.writeFileSync(path.join(repo, name), value); }
+    git(repo, 'add', '.'); git(repo, 'commit', '-qm', message); return git(repo, 'rev-parse', 'HEAD');
+  }
+  const base = commit({ 'service/a.js': 'base\n', 'native/appinfo.json': '{"version":"1.0.0"}', 'service/package.json': '{"version":"1.0.0"}' }, 'base');
+  git(repo, 'checkout', '-q', '-b', 'left'); const left = commit({ 'service/left.js': 'left\n' }, 'left base');
+  git(repo, 'checkout', '-q', '-b', 'right', base); const right = commit({ 'service/right.js': 'right\n' }, 'right base');
+  git(repo, 'checkout', '-q', '-b', 'source-identity', left); git(repo, 'merge', '-q', '--no-ff', '-m', 'source combines bases', right);
+  const source = commit(conflict ? { 'service/a.js': 'fork changed\n' } : { 'service/custom.js': 'preserved\n' }, 'fork customisation');
+  git(repo, 'checkout', '-q', '-b', 'official', right); git(repo, 'merge', '-q', '--no-ff', '-m', 'upstream combines bases', left);
+  const upstream = commit({ 'service/new.js': 'upstream\n', 'native/appinfo.json': '{"version":"1.1.0"}', 'service/package.json': '{"version":"1.1.0"}',
+    ...(conflict ? { 'service/a.js': 'upstream changed\n' } : {}) }, 'release');
+  git(repo, 'tag', 'v1.1.0');
+  git(repo, 'remote', 'add', 'origin', 'https://github.com/MoBluey/home-plus.git');
+  git(repo, 'config', 'branch.source-identity.remote', 'origin'); git(repo, 'checkout', '-q', '--detach', upstream);
+  const options = { repo, destination: path.join(dir, 'candidate'), source, upstream: 'v1.1.0', version: '1.1.0', sourceRepository: 'MoBluey/home-plus', upstreamRepository: 'pbalazaar/home-plus' };
+  return { dir, repo, base, left, right, source, upstream, options };
 }
 test('integrates tracked source without changing dirty user checkout or refs; replay is deterministic', t => {
   const f = fixture(t); fs.writeFileSync(path.join(f.repo, 'dirty'), 'private');
   const before = git(f.repo, 'show-ref'); const head = git(f.repo, 'rev-parse', 'HEAD');
   const result = prepare(f.options);
   assert.equal(result.status, 'failed'); assert.match(result.message, /checks/i);
+  assert.deepEqual(result.source.bases, [f.base]);
   const info = require('../tools/update-provenance').validate(JSON.parse(fs.readFileSync(path.join(f.options.destination, 'update-info-build.json'))));
   assert.equal(info.upstream.commit, f.upstream); assert.equal(info.source.commit, f.source); assert.equal(info.source.base, f.base); assert.equal(info.customised, true);
   assert.equal(fs.readFileSync(path.join(f.options.destination, 'service/custom.js'), 'utf8'), 'preserved\n');
@@ -60,12 +84,29 @@ test('reports genuine source conflicts and never packages them', t => {
   assert.throws(() => finish(result, f.options.destination, true), /conflict/);
   assert.equal(git(f.repo, 'rev-parse', 'v1.1.0'), upstream);
 });
-test('rejects invalid repositories, refs, version claims and unrelated base', t => {
+test('rejects invalid repositories, refs and version claims', t => {
   const f = fixture(t);
-  for (const change of [{ sourceRepository: '../../evil' }, { upstream: '--help' }, { source: 'missing' }, { base: f.upstream }, { version: '9.0.0' }, { destination: path.join(f.repo, 'candidate') }]) {
+  for (const change of [{ sourceRepository: '../../evil' }, { upstream: '--help' }, { source: 'missing' }, { version: '9.0.0' }, { destination: path.join(f.repo, 'candidate') }]) {
     assert.throws(() => prepare({ ...f.options, ...change }));
     assert.equal(fs.existsSync(f.options.destination), false);
   }
+});
+
+test('uses every criss-cross merge base and retains a compatible verified anchor', t => {
+  const f = crissCrossFixture(t, false);
+  assert.deepEqual(git(f.repo, 'merge-base', '--all', f.source, f.upstream).split('\n').sort(), [f.left, f.right].sort());
+  const result = prepare(f.options);
+  assert.equal(result.status, 'failed'); assert.equal(result.source.base, f.base);
+  assert.deepEqual(result.source.bases, [f.left, f.right].sort());
+  assert.equal(fs.readFileSync(path.join(f.options.destination, 'service/custom.js'), 'utf8'), 'preserved\n');
+  assert.equal(fs.readFileSync(path.join(f.options.destination, 'service/new.js'), 'utf8'), 'upstream\n');
+});
+
+test('reports genuine conflicts after Git combines every criss-cross base', t => {
+  const f = crissCrossFixture(t, true), result = prepare(f.options);
+  assert.equal(result.status, 'conflict'); assert.deepEqual(result.conflicts, ['service/a.js']);
+  assert.equal(result.source.base, f.base); assert.deepEqual(result.source.bases, [f.left, f.right].sort());
+  assert.equal(fs.existsSync(path.join(f.options.destination, 'update-info-build.json')), false);
 });
 test('failed checks cannot produce a ready result', t => {
   const f = fixture(t); const result = prepare(f.options);
@@ -251,4 +292,25 @@ test('fork workflow keeps candidate code in read-only jobs and publication in tr
   assert.match(result, /contents: write/); assert.match(result, /ref: \$\{\{ github.sha \}\}/);
   assert.doesNotMatch(result, /name: fork-candidate|candidate\.tar|tools\/build-release/);
   assert.match(result, /persist-credentials: false/);
+});
+
+test('required service gate accepts no candidate and rejects failed or cancelled work', () => {
+  const workflow = fs.readFileSync(path.resolve(__dirname, '../.github/workflows/fork-updates.yml'), 'utf8');
+  const step = workflow.match(/      - name: All service runtimes passed\n[\s\S]*?        run: \|\n((?:          .*\n)+)/);
+  assert.ok(step, 'service gate script');
+  const script = step[1].replace(/^ {10}/gm, '');
+  const cases = [
+    { prepare: 'success', candidate: '', service: 'skipped', pass: true },
+    { prepare: 'success', candidate: 'false', service: 'skipped', pass: true },
+    { prepare: 'success', candidate: 'true', service: 'success', pass: true },
+    { prepare: 'success', candidate: 'true', service: 'failure', pass: false },
+    { prepare: 'success', candidate: 'true', service: 'cancelled', pass: false },
+    { prepare: 'failure', candidate: '', service: 'skipped', pass: false },
+    { prepare: 'cancelled', candidate: '', service: 'skipped', pass: false }
+  ];
+  for (const entry of cases) {
+    const run = cp.spawnSync('bash', ['-e', '-c', script], { env: { ...process.env,
+      PREPARE_RESULT: entry.prepare, CANDIDATE: entry.candidate, SERVICE_RESULT: entry.service } });
+    assert.equal(run.status === 0, entry.pass, JSON.stringify(entry));
+  }
 });

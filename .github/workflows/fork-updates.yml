@@ -65,7 +65,6 @@ jobs:
           git fetch --no-tags https://github.com/pbalazaar/home-plus.git "refs/tags/v$VERSION:refs/tags/v$VERSION"
           UPSTREAM=$(git rev-parse "v$VERSION^{commit}")
           SOURCE=$(git rev-parse HEAD)
-          BASE=$(git merge-base --all "$SOURCE" "$UPSTREAM")
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
           mkdir -p "$RUNNER_TEMP/result"
@@ -75,7 +74,7 @@ jobs:
               exit 0
             fi
           fi
-          node tools/prepare-fork-update.js prepare "$GITHUB_WORKSPACE" "$RUNNER_TEMP/candidate" "$SOURCE" "$BASE" "$VERSION" "$GITHUB_REPOSITORY"
+          node tools/prepare-fork-update.js prepare "$GITHUB_WORKSPACE" "$RUNNER_TEMP/candidate" "$SOURCE" "$VERSION" "$GITHUB_REPOSITORY"
           cp "$RUNNER_TEMP/candidate/com.github.pbalazaar.homeplus.update.json" "$RUNNER_TEMP/result/"
           if [ -f "$RUNNER_TEMP/candidate/update-info-build.json" ]; then
             echo 'candidate=true' >> "$GITHUB_OUTPUT"
@@ -186,17 +185,24 @@ jobs:
         run: node --test test/*.test.js
 
   # Keep the existing required Linux check while testing every TV runtime above.
-  # This gate succeeds only after the entire service matrix has succeeded.
+  # With a candidate, this gate succeeds only after the entire service matrix.
+  # A successful preparation with no candidate is an expected no-op or conflict result.
   service-required:
     name: Service (ubuntu-24.04)
-    needs: service
+    needs: [prepare, service]
     if: always()
     runs-on: ubuntu-24.04
     steps:
       - name: All service runtimes passed
         env:
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          CANDIDATE: ${{ needs.prepare.outputs.candidate }}
           SERVICE_RESULT: ${{ needs.service.result }}
-        run: test "$SERVICE_RESULT" = success
+        run: |
+          [ "$PREPARE_RESULT" = success ]
+          if [ "$CANDIDATE" = true ]; then
+            [ "$SERVICE_RESULT" = success ]
+          fi
 
   launcher:
     needs: prepare

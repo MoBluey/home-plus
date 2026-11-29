@@ -58,28 +58,33 @@ function prepare(options) {
   if (!path.isAbsolute(repo) || !path.isAbsolute(destination) || fs.existsSync(destination)) throw new Error('Repository/destination must be absolute and destination must not exist');
   const relativeDestination = path.relative(fs.realpathSync(repo), path.join(fs.realpathSync(path.dirname(destination)), path.basename(destination)));
   if (!relativeDestination.startsWith('..' + path.sep) && relativeDestination !== '..' && !path.isAbsolute(relativeDestination)) throw new Error('Candidate must be outside the user repository');
-  const source = revision(repo, options.source), upstream = revision(repo, options.upstream), base = revision(repo, options.base);
+  const source = revision(repo, options.source), upstream = revision(repo, options.upstream);
   if (checkoutRepository(repo, source) !== sourceRepository) throw new Error('Source repository does not match checkout identity');
-  const bases = git(repo, ['merge-base', '--all', source, upstream]).split('\n');
-  if (bases.length !== 1 || bases[0] !== base) throw new Error('Ambiguous or unverified upstream integration base');
-  for (const target of [source, upstream]) git(repo, ['merge-base', '--is-ancestor', base, target]);
+  const bases = git(repo, ['merge-base', '--all', source, upstream]).split('\n').filter(Boolean).sort();
+  if (!bases.length) throw new Error('Source and upstream have no common integration base');
+  for (const integrationBase of bases) for (const target of [source, upstream]) git(repo, ['merge-base', '--is-ancestor', integrationBase, target]);
+  // Older installed services require one 40-hex source.base. Keep a real shared
+  // ancestor as that compatible provenance anchor; source.bases records every
+  // best common ancestor that Git actually uses for the merge.
+  const anchors = bases.length === 1 ? bases : git(repo, ['merge-base', '--all', '--octopus', ...bases]).split('\n').filter(Boolean).sort();
+  if (anchors.length !== 1) throw new Error('Integration bases have no unique common provenance anchor');
+  const base = anchors[0];
+  for (const integrationBase of bases) git(repo, ['merge-base', '--is-ancestor', base, integrationBase]);
   for (const name of ['native/appinfo.json', 'service/package.json']) {
     if (JSON.parse(git(repo, ['show', upstream + ':' + name])).version !== version) throw new Error('Upstream package version does not match release');
   }
   // A cloned object store avoids worktree registration and any writes to the source repo.
   git(repo, ['clone', '--quiet', '--no-checkout', '--no-hardlinks', '--', repo, destination]);
   git(destination, ['checkout', '--quiet', '--detach', upstream]);
-  // One synthetic parent anchors the COMPLETE tracked source delta to its verified
-  // base. Git can drop identical hunks already upstream, but real overlaps conflict.
-  const tree = git(destination, ['rev-parse', source + '^{tree}']);
-  const delta = git(destination, ['commit-tree', tree, '-p', base], 'Managed fork source\n');
   const result = {
     schemaVersion: 1,
     upstream: { repository: upstreamRepository, version, tag: 'v' + version, commit: upstream },
-    source: { repository: sourceRepository, commit: source, base },
+    source: { repository: sourceRepository, commit: source, base, bases },
     status: 'failed', message: 'Candidate checks have not completed.', conflicts: [], customisations: []
   };
-  try { git(destination, ['merge', '--no-commit', '--no-ff', delta]); }
+  // Merge the real histories. Git combines multiple best bases recursively; no
+  // base is selected arbitrarily and no commit is replayed into the user checkout.
+  try { git(destination, ['merge', '--no-commit', '--no-ff', source]); }
   catch (error) {
     const conflicts = git(destination, ['diff', '--name-only', '--diff-filter=U']).split('\n').filter(Boolean);
     if (!conflicts.length) throw error;
@@ -133,12 +138,12 @@ if (require.main === module) {
   try {
     const [command, ...values] = process.argv.slice(2);
     if (command === 'prepare') {
-      const [repo, destination, source, base, version, sourceRepository] = values;
-      console.log(JSON.stringify(prepare({ repo, destination, source, base, version, sourceRepository, upstream: 'v' + version, upstreamRepository: 'pbalazaar/home-plus' })));
+      const [repo, destination, source, version, sourceRepository] = values;
+      console.log(JSON.stringify(prepare({ repo, destination, source, version, sourceRepository, upstream: 'v' + version, upstreamRepository: 'pbalazaar/home-plus' })));
     } else if (command === 'finish') {
       const [file, candidate, passed] = values;
       const result = JSON.parse(fs.readFileSync(file));
       fs.writeFileSync(file, JSON.stringify(finish(result, candidate, passed === 'true'), null, 2) + '\n');
-    } else throw new Error('Usage: prepare-fork-update.js prepare <repo> <new-directory> <source-ref> <verified-base> <version> <fork-owner/repo> | finish <result-file> <candidate> <true|false>');
+    } else throw new Error('Usage: prepare-fork-update.js prepare <repo> <new-directory> <source-ref> <version> <fork-owner/repo> | finish <result-file> <candidate> <true|false>');
   } catch (error) { console.error(error.message); process.exitCode = 1; }
 }

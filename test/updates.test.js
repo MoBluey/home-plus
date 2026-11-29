@@ -94,7 +94,7 @@ test('keep survives a custom conflict becoming ready and cached checks respect d
   let status = 'conflict', count = 0;
   const f = fixture({ startupDelay: 1, fetchRelease: async () => {
     count++; const upstream = release('0.26.0'); upstream.repository = 'pbalazaar/home-plus';
-    const result = { schemaVersion: 1, upstream, source: { repository: 'MoBluey/home-plus', commit: 'c'.repeat(40), base: 'a'.repeat(40) }, status, message: status, conflicts: [], customisations: ['updater'] };
+    const result = { schemaVersion: 1, upstream, source: { repository: 'MoBluey/home-plus', commit: 'c'.repeat(40), base: 'a'.repeat(40), bases: ['d'.repeat(40), 'e'.repeat(40)] }, status, message: status, conflicts: [], customisations: ['updater'] };
     if (status === 'ready') result.artifact = Object.assign({}, upstream.artifact, { url: 'https://github.com/MoBluey/home-plus/releases/download/upstream-v0.26.0/' + APP + '_0.26.0_cccccccccccc_bbbbbbbbbbbb_all.ipk' });
     return { upstream, result };
   } });
