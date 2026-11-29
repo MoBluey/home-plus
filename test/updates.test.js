@@ -55,6 +55,23 @@ function fixture(extra) {
     close() { remove.rmSync(dir, { recursive: true, force: true }); }
   };
 }
+function known(f, repository) {
+  const app = f.options.appDir, service = f.options.serviceDir, packageDir = f.options.packageDir;
+  fs.mkdirSync(app); fs.mkdirSync(service); fs.mkdirSync(packageDir);
+  fs.writeFileSync(path.join(app, 'payload'), 'known');
+  fs.writeFileSync(path.join(packageDir, 'packageinfo.json'), 'known package');
+  const digest = crypto.createHash('sha256').update('known').digest('hex');
+  const packageDigest = crypto.createHash('sha256').update('known package').digest('hex');
+  fs.writeFileSync(path.join(app, 'update-info.json'), JSON.stringify({
+    schemaVersion: 1,
+    upstream: { repository: release.UPSTREAM, version: '0.26.0', tag: 'v0.26.0', commit: 'a'.repeat(40) },
+    source: { repository, commit: 'c'.repeat(40), base: 'a'.repeat(40) },
+    customised: repository !== release.UPSTREAM,
+    customisations: repository === release.UPSTREAM ? [] : ['service/updates.js'],
+    updater: true,
+    fileHashes: { 'application/payload': digest, 'package/packageinfo.json': packageDigest }
+  }));
+}
 async function check(controller) {
   await controller.act({ action: 'check' });
   await until(() => controller.state().phase !== 'checking');
@@ -128,7 +145,7 @@ test('exact confirmation is required and changed official metadata prevents inst
     await assert.rejects(controller.act({ action: 'install', version: state.upstreamVersion,
       confirmation: state.confirmation, target: 'preserve' }), /target/i);
     f.release(official('0.27.0', 'c'.repeat(64)));
-    await controller.act({ action: 'install', version: state.upstreamVersion, confirmation: state.confirmation });
+    await controller.act({ action: 'install', version: state.upstreamVersion, confirmation: state.confirmation, target: 'upstream' });
     await until(() => controller.state().phase !== 'installing');
     assert.strictEqual(launches, 0);
     assert.match(controller.state().message, /changed/i);
@@ -141,10 +158,71 @@ test('confirmed official release is the only package passed to the independent w
   const controller = createUpdates(f.options);
   try {
     const state = await check(controller);
-    await controller.act({ action: 'install', version: state.upstreamVersion, confirmation: state.confirmation });
+    await controller.act({ action: 'install', version: state.upstreamVersion, confirmation: state.confirmation, target: 'upstream' });
     await until(() => !!launched);
     assert.deepStrictEqual(launched.artifact, official('0.27.0').artifact);
     assert.strictEqual(launched.confirmation, state.confirmation);
+    assert.strictEqual(launched.target, 'upstream');
+  } finally { controller.close(); f.close(); }
+});
+
+test('verified installed fork fixes the feed and passes its immutable preserved package to the worker', async () => {
+  let feed, launched;
+  const upstream = official('0.27.0');
+  const source = { repository: 'MoBluey/home-plus', commit: 'c'.repeat(40), base: 'a'.repeat(40),
+    bases: ['d'.repeat(40), 'e'.repeat(40)] };
+  const digest = 'f'.repeat(64);
+  const artifact = { version: '0.27.0', size: 2048, sha256: digest,
+    url: 'https://github.com/MoBluey/home-plus/releases/download/upstream-v0.27.0/' + APP +
+      '_0.27.0_' + source.commit.slice(0, 12) + '_' + digest.slice(0, 12) + '_all.ipk' };
+  const result = { schemaVersion: 1, upstream, source, status: 'ready', message: 'ready', conflicts: [],
+    customisations: ['service/updates.js'], artifact };
+  const f = fixture({
+    fetchRelease: async repository => { feed = repository; return { upstream, result }; },
+    launchWorker: async options => { launched = options; }
+  });
+  known(f, source.repository);
+  const controller = createUpdates(f.options);
+  try {
+    const state = await check(controller);
+    assert.strictEqual(feed, source.repository);
+    assert.strictEqual(state.currentSource, 'Custom build');
+    assert.strictEqual(state.canInstallPreserved, true);
+    assert.strictEqual(state.canInstallUpstream, true);
+    await controller.act({ action: 'install', version: state.upstreamVersion, confirmation: state.confirmation, target: 'preserve' });
+    await until(() => !!launched);
+    assert.deepStrictEqual(launched.artifact, artifact);
+    assert.strictEqual(launched.target, 'preserve');
+  } finally { controller.close(); f.close(); }
+});
+
+test('package metadata drift makes installed provenance unknown and disables preservation', async () => {
+  let feed = 'not checked';
+  const f = fixture({ fetchRelease: async repository => { feed = repository; return official('0.27.0'); } });
+  known(f, 'MoBluey/home-plus');
+  fs.writeFileSync(path.join(f.options.packageDir, 'packageinfo.json'), 'changed package');
+  const controller = createUpdates(f.options);
+  try {
+    const state = await check(controller);
+    assert.strictEqual(feed, null);
+    assert.strictEqual(state.currentSource, 'Unknown build');
+    assert.strictEqual(state.canInstallPreserved, false);
+    assert.strictEqual(state.canInstallUpstream, true);
+  } finally { controller.close(); f.close(); }
+});
+
+test('package runtime-looking basenames are not exempt from drift detection', async () => {
+  let feed = 'not checked';
+  const f = fixture({ fetchRelease: async repository => { feed = repository; return official('0.27.0'); } });
+  known(f, 'MoBluey/home-plus');
+  fs.mkdirSync(path.join(f.options.packageDir, 'cache'));
+  fs.writeFileSync(path.join(f.options.packageDir, 'cache', 'state'), 'manual package payload');
+  const controller = createUpdates(f.options);
+  try {
+    const state = await check(controller);
+    assert.strictEqual(feed, null);
+    assert.strictEqual(state.currentSource, 'Unknown build');
+    assert.strictEqual(state.canInstallPreserved, false);
   } finally { controller.close(); f.close(); }
 });
 
@@ -162,7 +240,7 @@ test('older releases, duplicate requests and corrupt durable state fail closed',
   controller = createUpdates(f.options);
   try {
     const state = await check(controller);
-    const action = { action: 'install', version: state.upstreamVersion, confirmation: state.confirmation };
+    const action = { action: 'install', version: state.upstreamVersion, confirmation: state.confirmation, target: 'upstream' };
     await controller.act(action);
     await assert.rejects(controller.act(action), /already running/i);
     await until(() => typeof finish === 'function');
@@ -178,7 +256,7 @@ test('older releases, duplicate requests and corrupt durable state fail closed',
     assert.strictEqual(controller.busy(), true);
     assert.strictEqual(controller.state().phase, 'recovering');
     await assert.rejects(controller.act({ action: 'install', version: state.upstreamVersion,
-      confirmation: state.confirmation }), /already running/i);
+      confirmation: state.confirmation, target: 'upstream' }), /already running/i);
   } finally { controller.close(); bad.close(); }
 });
 
