@@ -1,7 +1,7 @@
 /* The Control Center over other apps: the Settings key, with an app in front, opens it as a system
  * UI (systemUIManager/launch) with the controls' state; while it's open the service grabs frames of
  * the video for its glass; and it asks the service, over the API, to open what it can't. The real
- * service.js on the preview harness's stand-in webOS, with an app folder that has the QML. */
+ * service on the preview harness's stand-in webOS, with an app folder that has the QML. */
 'use strict';
 
 const test = require('node:test');
@@ -10,15 +10,14 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { fileURLToPath } = require('url');
-const { until, sleep, startService } = require('./helpers');
+const { until, sleep, startService, jsonLines } = require('./helpers');
 
 const ROOT = path.join(__dirname, '..');
 const windows = process.platform === 'win32' && 'the TV\'s: file URLs of Unix paths, links and Unix modes'; /* a reason to skip */
 let svc, port, token, dir;
 const call = (...args) => svc.call(...args);
 
-const lines = (file) => (fs.existsSync(path.join(dir, file)) ? fs.readFileSync(path.join(dir, file), 'utf8') : '')
-  .split('\n').filter(Boolean).map((l) => JSON.parse(l));
+const lines = (file) => jsonLines(path.join(dir, file));
 const lunaLog = () => lines('luna.log');
 const calls = (uri) => lunaLog().filter((c) => c.uri === uri);
 const SHOT = 'luna://com.webos.service.capture/executeOneShot', LAUNCH = 'luna://com.webos.service.systemUIManager/launch';
@@ -87,6 +86,8 @@ test('overlay: the Settings key opens it over the app in front, with the control
   assert.ok(!fs.existsSync(path.join(m[1], 'qml-old')), "an older version's link is gone");
   const p = launch.params.params;
   assert.ok(Array.isArray(p.state.controls) && p.state.controls.length, 'the controls on show');
+  assert.equal(p.state.accessibilityPreset, 'standard');
+  assert.equal(p.state.spoken, false, 'speech must be enabled explicitly');
   assert.equal(p.token, token, 'the API token: it can only reach the service over the API');
   assert.equal(p.port, port);
   const fm = new RegExp(`^file://${path.join(dir, 'frames')}/(homeplus-cc-[^/]+)/frame\\.png$`).exec(p.frame);
@@ -135,19 +136,20 @@ test('overlay: Settings: its pages over the API, and a row changed where the lau
   assert.match(bad.json.errorText, /not a setting/);
 });
 
-test('overlay: Settings: the Home button changes as it does from Home+', async () => {
-  try {
-    await call('POST', '/api/settings', { body: { row: 'homeButton' } });
-    assert.equal((await call('GET', '/api/home')).json.mode, 'off');
-    await call('POST', '/api/settings', { body: { row: 'homeButton' } });
-    assert.notEqual((await call('GET', '/api/home')).json.mode, 'off');
-  } finally {
-    await call('POST', '/api/home', { body: { mode: 'watch', asked: true } });
-  }
+test('overlay: Settings opens the Home button trial in Home+ without changing the key', async () => {
+  const before = (await call('GET', '/api/home')).json.mode;
+  const { json } = await call('POST', '/api/settings', { body: {} });
+  const home = json.pages.find((p) => p.id === 'remote').rows[0];
+  assert.deepEqual([home.id, home.kind, home.page], ['homeButton', 'home', 'homeButton']);
+  const direct = await call('POST', '/api/settings', { body: { row: 'homeButton' } });
+  assert.equal(direct.status, 500);
+  assert.match(direct.json.errorText, /not a setting/);
+  assert.equal((await call('GET', '/api/home')).json.mode, before);
 });
 
 test('overlay: a row that can\'t be done over an app opens Home+, and tells the launcher which page', async () => {
-  for (const target of ['general', 'accounts', 'about']) {
+  for (const target of ['general', 'accounts', 'about', 'homeButton', 'remoteGuide', 'remoteAdvanced',
+    'presets', 'textDisplay', 'focusSettings', 'motionSettings', 'remoteControls', 'audioHints']) {
     assert.equal((await call('POST', '/api/overlay', { body: { event: 'open', target } })).status, 200);
     assert.deepEqual(calls('luna://com.webos.applicationManager/launch').at(-1).params, { id: 'com.github.pbalazaar.homeplus' });
     assert.ok((await call('GET', '/api/events')).json.events.includes(target), target);
@@ -207,6 +209,19 @@ test('overlay: the Input key opens it on its inputs alone; again, the open panel
   await call('POST', '/api/overlay', { body: { event: 'closed' } });
 });
 
+test('overlay: a player behind an AV receiver, picked from its inputs, opens on its port', async () => {
+  await call('POST', '/api/key', { body: { key: 'input' } });
+  const player = calls(LAUNCH).at(-1).params.params.state.inputs.find((i) => i.label === 'Blu-ray');
+  try {
+    assert.equal((await call('POST', '/api/overlay', { body: { event: 'open', app: player.appId } })).status, 200);
+    assert.deepEqual(calls('luna://com.webos.applicationManager/launch').at(-1).params,
+      { id: 'com.webos.app.hdmi3', params: { id: 'uniqueId', value: '11', PhysicalAddress: '2300' } });
+    assert.equal((await call('POST', '/api/overlay', { body: { event: 'open', app: 'com.webos.app.hdmi3#12#2400' } })).status, 500, 'only one it offered');
+  } finally {
+    await call('POST', '/api/overlay', { body: { event: 'closed' } });
+  }
+});
+
 test('overlay: when it can\'t open, or fails to load, the Input key gives LG\'s Input picker', async () => {
   await call('POST', '/api/key', { body: { key: 'input' } });
   await call('POST', '/api/overlay', { body: { event: 'failed', error: 'a mistake in the QML' } });
@@ -221,19 +236,23 @@ test('overlay: when it can\'t open, or fails to load, the Input key gives LG\'s 
   }
 });
 
-test('overlay: with Reduce Transparency (solid panels), no frames of the video are taken', async () => {
-  await call('POST', '/api/prefs', { body: { reduceTransparency: true } });
+test('overlay: accessibility preferences reach the panel and solid panels need no frames', async () => {
+  const prefs = { reduceTransparency: true, largeText: 1, highContrast: true, strongFocus: true,
+    holdMs: 1000, slowRepeat: true, pointerSpeed: -1, pointerOff: true, hideHints: true, accessibilityPreset: 'custom' };
+  const defaults = { reduceTransparency: false, largeText: 0, highContrast: false, strongFocus: false,
+    holdMs: 650, slowRepeat: false, pointerSpeed: 0, pointerOff: false, hideHints: false, accessibilityPreset: 'standard' };
+  await call('POST', '/api/prefs', { body: prefs });
   try {
     const before = calls('luna://com.webos.service.capture/executeOneShot').length;
     await call('POST', '/api/key', { body: { key: 'settings' } });
     const launch = calls('luna://com.webos.service.systemUIManager/launch').at(-1);
     assert.equal(launch.params.params.frame, '', 'no frames to show');
-    assert.equal(launch.params.params.state.reduceTransparency, true);
+    for (const key of Object.keys(prefs)) assert.equal(launch.params.params.state[key], prefs[key], key);
     await new Promise((done) => setTimeout(done, 700));
     assert.equal(calls('luna://com.webos.service.capture/executeOneShot').length, before, 'none taken');
     await call('POST', '/api/overlay', { body: { event: 'closed' } });
   } finally {
-    await call('POST', '/api/prefs', { body: { reduceTransparency: false } });
+    await call('POST', '/api/prefs', { body: defaults });
   }
 });
 
@@ -273,6 +292,7 @@ async function openWith(what) {
   fs.writeFileSync(path.join(dir, 'capture.json'), JSON.stringify(what));
   const grabs = () => calls('luna://com.webos.service.capture/executeOneShot').length, before = grabs();
   assert.deepEqual((await call('POST', '/api/key', { body: { key: 'settings' } })).json, { opened: 'overlay' });
+  await call('POST', '/api/overlay', { body: { event: 'opened' } });
   await until(() => grabs() >= before + 3, 5000, 'the screen, then the video twice');
   return path.dirname(fileURLToPath(calls('luna://com.webos.service.systemUIManager/launch').at(-1).params.params.frame));
 }
@@ -412,6 +432,7 @@ test('overlay: so many frames a second at most (three on the TV), each counted f
   const since = Date.now();
   try {
     await call('POST', '/api/key', { body: { key: 'settings' } });
+    await call('POST', '/api/overlay', { body: { event: 'opened' } });
     await until(() => videoSince(since).filter((c) => c.end).length >= 6, 5000, 'six frames of the video');
   } finally {
     await close();
@@ -444,6 +465,7 @@ test('overlay: a capture that comes after it was given up on isn\'t shown, its f
   const since = Date.now();
   try {
     await call('POST', '/api/key', { body: { key: 'settings' } });
+    await call('POST', '/api/overlay', { body: { event: 'opened' } });
     const frames = framesFolder(), opened = await ask(0);
     assert.equal(opened.picture, true, 'the screen as it opened');
     await until(() => videoSince(since).length >= 2, 4000, 'a frame that came too late, and the next asked for');
@@ -468,11 +490,13 @@ test('overlay: closed while it waits to try again, it stops at once: opened agai
     const since = Date.now();
     try {
       await call('POST', '/api/key', { body: { key: 'settings' } });
+      await call('POST', '/api/overlay', { body: { event: 'opened' } });
       await until(() => videoSince(since).length >= 3, 4000, `three tries (then it waits ${RETRY[2]} ms)`);
       fs.writeFileSync(path.join(dir, 'capture.json'), JSON.stringify({ VIDEO: 'moving' }));
       await call('POST', '/api/overlay', { body: { event: 'closed' } });
       const again = Date.now();
       assert.deepEqual((await call('POST', '/api/key', { body: { key: 'settings' } })).json, { opened: 'overlay' });
+      await call('POST', '/api/overlay', { body: { event: 'opened' } });
       await until(() => videoSince(again).length >= 1, 3000, 'a frame of the video for the new one');
       return videoSince(again)[0].start - again;
     } finally {
@@ -508,6 +532,7 @@ test('overlay: a capture the TV never answers holds the next one back only as lo
     const since = Date.now();
     try {
       await call('POST', '/api/key', { body: { key: 'settings' } });
+      await call('POST', '/api/overlay', { body: { event: 'opened' } });
       await until(() => videoSince(since).length >= 1, 3000, 'a frame of the video asked for');
       fs.writeFileSync(path.join(dir, 'capture.json'), JSON.stringify({ VIDEO: 'moving' }));
       const n = (await ask(0)).n;
@@ -530,6 +555,7 @@ test('overlay: while the video can\'t be captured it\'s asked for less and less 
     const since = Date.now();
     try {
       await call('POST', '/api/key', { body: { key: 'settings' } });
+      await call('POST', '/api/overlay', { body: { event: 'opened' } });
       await until(() => videoSince(since).length >= 3, 4000, 'three tries');
       waits = gaps(videoSince(since));
       for (const [i, ms] of RETRY.slice(0, 2).entries()) assert.ok(waits[i] >= ms - 5, `waits of ${RETRY}: ${waits}`);
@@ -567,4 +593,225 @@ test('overlay: Blur Over Video, closed and opened again at once: PicCap stays pa
   await until(() => piccap('start') > starts, 3000, 'PicCap to start again after the last close');
   await sleep(AGAIN_MS + 300);
   assert.equal(piccap('start'), starts + 1, 'once');
+});
+
+// ---- Overlay silent-failure timeout & recovery, and Home Chooser close-before-launch
+
+async function startIsolatedOverlay(extraEnv = {}, { withHomeChooser = false } = {}) {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-overlay-guard-'));
+  fs.writeFileSync(path.join(d, 'apps.txt'), 'netflix|Netflix,youtube|YouTube');
+  const appsDir = path.join(d, 'apps');
+  const app = path.join(appsDir, 'com.github.pbalazaar.homeplus');
+  fs.mkdirSync(path.join(app, 'qml'), { recursive: true });
+  for (const f of ['ControlCenter.qml', 'ControlCenterView.qml']) fs.copyFileSync(path.join(ROOT, 'native/qml', f), path.join(app, 'qml', f));
+  if (withHomeChooser) {
+    const hcDir = path.join(appsDir, 'org.webosbrew.homechooser');
+    fs.mkdirSync(hcDir, { recursive: true });
+    fs.writeFileSync(path.join(hcDir, 'appinfo.json'), JSON.stringify({ id: 'org.webosbrew.homechooser', title: 'Home Chooser' }));
+  }
+  const framesRoot = path.join(d, 'frames');
+  fs.mkdirSync(framesRoot);
+  const lunaFile = path.join(d, 'luna.log');
+  const s = await startService(d, Object.assign({
+    HOMEPLUS_APP_DIR: app,
+    HOMEPLUS_FRAMES_DIR: framesRoot,
+    HOMEPLUS_PREVIEW_LUNA_LOG: lunaFile,
+    HOMEPLUS_PREVIEW_FOREGROUND: 'netflix',
+    HOMEPLUS_CAPTURE_RATE: '10',
+    HOMEPLUS_OVERLAY_OPENED_TIMEOUT_MS: '300',
+    HOMEPLUS_HOME_CHOOSER_CLOSE_MS: '450',
+    HOMEPLUS_HOME_CHOOSER_EXIT_DELAY_MS: '30'
+  }, extraEnv));
+  const readLuna = () => jsonLines(lunaFile);
+  return {
+    d, appsDir, framesRoot, s, readLuna,
+    calls: (uri) => readLuna().filter((c) => c.uri === uri),
+    async stop() {
+      await s.stop();
+      fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+    }
+  };
+}
+
+test('overlay: silent launch failure (never reports opened) resets state, cleans frames and falls back to Quick Settings / Input picker', { skip: windows }, async () => {
+  const t = await startIsolatedOverlay();
+  try {
+    // 1. Settings key: never sends event: 'opened' -> times out, stops capture, cleans framesDir, closes overlay, launches Quick Settings
+    assert.deepEqual((await t.s.call('POST', '/api/key', { body: { key: 'settings' } })).json, { opened: 'overlay' });
+    await until(() => t.calls(LAUNCH).some((c) => c.params.appId === 'com.webos.app.quicksettings'), 2000, 'Quick Settings fallback');
+    await until(() => fs.readdirSync(t.framesRoot).length === 0, 2000, 'frames folder cleaned up');
+    assert.equal((await t.s.call('POST', '/api/settings', { body: {} })).json.frame, '', 'overlayOpen reset');
+    assert.ok(t.calls('luna://com.webos.service.systemUIManager/closeByAppId').some((c) => c.params.appId === 'com.github.pbalazaar.homeplus.cc'), 'stale overlay closed');
+    const shotsAfterSettings = t.calls(SHOT).length;
+    await sleep(350);
+    assert.equal(t.calls(SHOT).length, shotsAfterSettings, 'captureFrames stopped');
+
+    // 2. Input key: never sends event: 'opened' -> times out, cleans framesDir, launches Input picker
+    assert.deepEqual((await t.s.call('POST', '/api/key', { body: { key: 'input' } })).json, { opened: 'overlay' });
+    await until(() => t.calls(LAUNCH).some((c) => c.params.appId === 'com.webos.app.quickinputpicker'), 2000, 'Input picker fallback');
+    await until(() => fs.readdirSync(t.framesRoot).length === 0, 2000, 'input frames folder cleaned up');
+
+    // 3. Normal open (reports event: 'opened' promptly): cancels timeout, no fallback launched
+    const qsBefore = t.calls(LAUNCH).filter((c) => c.params.appId === 'com.webos.app.quicksettings').length;
+    assert.deepEqual((await t.s.call('POST', '/api/key', { body: { key: 'settings' } })).json, { opened: 'overlay' });
+    assert.equal((await t.s.call('POST', '/api/overlay', { body: { event: 'opened' } })).status, 200);
+    await sleep(450);
+    assert.equal(t.calls(LAUNCH).filter((c) => c.params.appId === 'com.webos.app.quicksettings').length, qsBefore, 'no fallback after opened');
+    assert.ok((await t.s.call('POST', '/api/settings', { body: {} })).json.frame, 'overlay remains open');
+
+    // 4. Toggle-close (pressing Settings again while already shown) does not trigger Quick Settings fallback
+    assert.deepEqual((await t.s.call('POST', '/api/key', { body: { key: 'settings' } })).json, { opened: 'overlay' });
+    await sleep(450);
+    assert.equal(t.calls(LAUNCH).filter((c) => c.params.appId === 'com.webos.app.quicksettings').length, qsBefore, 'toggle-close never falls back');
+    await t.s.call('POST', '/api/overlay', { body: { event: 'closed' } });
+    await until(() => fs.readdirSync(t.framesRoot).length === 0, 2000, 'frames folder cleaned after close');
+
+    // 5. Explicit event: 'failed' before timeout triggers fallback once (no double-fallback)
+    assert.deepEqual((await t.s.call('POST', '/api/key', { body: { key: 'settings' } })).json, { opened: 'overlay' });
+    assert.equal((await t.s.call('POST', '/api/overlay', { body: { event: 'failed', error: 'qml error' } })).status, 200);
+    await sleep(450);
+    assert.equal(t.calls(LAUNCH).filter((c) => c.params.appId === 'com.webos.app.quicksettings').length, qsBefore + 1, 'fallback launched once');
+  } finally {
+    await t.stop();
+  }
+});
+
+// The state takes as long as the slowest thing the TV is asked; the panel doesn't wait for it but the first time.
+test('overlay: it opens at once with the last state known, and has the TV\'s own as the answer to its "opened"', { skip: windows }, async () => {
+  const SLOW = 1200;
+  const t = await startIsolatedOverlay({ HOMEPLUS_PREVIEW_LUNA_SLOW: `connectionmanager/getStatus=${SLOW}`, HOMEPLUS_OVERLAY_OPENED_TIMEOUT_MS: '5000' });
+  const event = async (body) => (await t.s.call('POST', '/api/overlay', { body })).json;
+  const press = async (key) => {
+    const from = Date.now();
+    assert.deepEqual((await t.s.call('POST', '/api/key', { body: { key } })).json, { opened: 'overlay' });
+    return Date.now() - from;
+  };
+  try {
+    assert.ok(await press('settings') >= SLOW, 'the first time there\'s none known: it waits for the TV');
+    assert.deepEqual(await event({ event: 'opened' }), { returnValue: true }, 'and has nothing newer to be told');
+    const first = t.calls(LAUNCH).at(-1).params.params.state;
+    await event({ event: 'closed' });
+
+    assert.ok(await press('settings') < SLOW, 'then it opens before the TV has answered');
+    const second = t.calls(LAUNCH).at(-1).params.params.state;
+    assert.deepEqual(second.controls, first.controls, 'with the controls as they were');
+    const told = await event({ event: 'opened' });
+    assert.deepEqual(told.state.controls, first.controls, 'and the TV\'s own come as soon as they\'re in');
+    assert.ok(told.state.inputs.length && told.state.catalog.length, 'a whole state');
+
+    // a control's new value is the answer, before the rest of the state is asked for again
+    const from = Date.now();
+    const ran = (await t.s.call('POST', '/api/control', { body: { action: 'run', value: 'eyeComfort', quick: true } })).json;
+    assert.ok(Date.now() - from < SLOW, 'at once');
+    const eye = (state) => state.controls.find((c) => c.id === 'eyeComfort').value;
+    assert.equal(ran.quick, true, 'it says that the TV wasn\'t asked since');
+    assert.notEqual(eye(ran), eye(first), 'with the change');
+    assert.equal(eye((await t.s.call('POST', '/api/control', { body: { action: 'state' } })).json), eye(ran), 'which is what the TV says too');
+    assert.equal((await t.s.call('POST', '/api/control', { body: { action: 'run', value: 'eyeComfort' } })).json.quick, undefined, 'not asked to be quick, it waits');
+
+    // closed before the TV answered: its "opened" is answered all the same, with nothing
+    await event({ event: 'closed' });
+    await press('input');
+    const waiting = event({ event: 'opened' });
+    await sleep(100);
+    await event({ event: 'closed' });
+    assert.deepEqual(await waiting, { returnValue: true }, 'an answer it no longer needs doesn\'t keep it waiting');
+  } finally {
+    await t.stop();
+  }
+});
+
+test('overlay: the Settings key again only asks the panel on show to close; gone unnoticed, it\'s opened anew', { skip: windows }, async () => {
+  const t = await startIsolatedOverlay();
+  const press = async () => assert.deepEqual((await t.s.call('POST', '/api/key', { body: { key: 'settings' } })).json, { opened: 'overlay' });
+  const event = (body) => t.s.call('POST', '/api/overlay', { body });
+  const ours = () => t.calls(LAUNCH).filter((c) => c.params.appId === 'com.github.pbalazaar.homeplus.cc');
+  try {
+    await press();
+    await event({ event: 'opened' });
+    await until(() => t.calls('luna://com.webos.service.eim/getAllInputStatus').length, 2000, 'the state');
+    const folders = fs.readdirSync(t.framesRoot), status = t.calls('luna://com.webos.service.connectionmanager/getStatus').length;
+    await press();
+    assert.deepEqual(ours().at(-1).params.params, { again: 'settings', port: t.s.port, token: t.s.token }, 'no state, and no frames of its own');
+    assert.deepEqual(fs.readdirSync(t.framesRoot), folders, 'its frames go on until it has closed');
+    assert.equal(t.calls('luna://com.webos.service.connectionmanager/getStatus').length, status, 'the TV isn\'t asked');
+    await event({ event: 'closed' });
+    await sleep(250);
+    assert.equal(ours().length, 2, 'closed, and that\'s all');
+
+    await press();
+    await event({ event: 'opened' });
+    await press();
+    await event({ event: 'closed', gone: true }); /* the window had no panel: it went without a word */
+    await until(() => ours().length === 5, 2000, 'a new panel');
+    assert.ok(ours().at(-1).params.params.state.controls.length, 'with its state');
+  } finally {
+    await t.stop();
+  }
+});
+
+test('overlay: Home Chooser Home Button defers launch until overlay sends closed, with safety fallback timer', { skip: windows }, async () => {
+  const HC = 'org.webosbrew.homechooser';
+  const HP = 'com.github.pbalazaar.homeplus';
+  const t = await startIsolatedOverlay({ HOMEPLUS_OVERLAY_OPENED_TIMEOUT_MS: '5000' }, { withHomeChooser: true });
+  const hcLaunches = () => t.calls('luna://com.webos.applicationManager/launch').filter((c) => c.params && c.params.id === HC);
+  try {
+    // 1. Trigger Home Button inside open overlay -> deferred until event: 'closed'
+    assert.deepEqual((await t.s.call('POST', '/api/key', { body: { key: 'settings' } })).json, { opened: 'overlay' });
+    await t.s.call('POST', '/api/overlay', { body: { event: 'opened' } });
+    const act = await t.s.call('POST', '/api/settings', { body: { row: 'homeButton', dir: 1 } });
+    assert.equal(act.status, 200);
+    assert.equal(hcLaunches().length, 0, 'not launched while overlay is still open');
+    await sleep(120);
+    assert.equal(hcLaunches().length, 0, 'still deferred while waiting for closed event');
+
+    // Panel sends event: 'closed' (and a duplicate closed): launches Home Chooser once after exit delay
+    assert.equal((await t.s.call('POST', '/api/overlay', { body: { event: 'closed' } })).status, 200);
+    assert.equal((await t.s.call('POST', '/api/overlay', { body: { event: 'closed' } })).status, 200);
+    await until(() => hcLaunches().length === 1, 2000, 'Home Chooser launched after overlay closed');
+    assert.deepEqual(hcLaunches()[0].params, { id: HC, params: { request: HP } });
+    await sleep(150);
+    assert.equal(hcLaunches().length, 1, 'launched only once');
+
+    // 2. If event: 'closed' is missed, safety timer closes overlay and still launches Home Chooser
+    assert.deepEqual((await t.s.call('POST', '/api/key', { body: { key: 'settings' } })).json, { opened: 'overlay' });
+    await t.s.call('POST', '/api/overlay', { body: { event: 'opened' } });
+    assert.equal((await t.s.call('POST', '/api/settings', { body: { row: 'homeButton', dir: 1 } })).status, 200);
+    assert.equal(hcLaunches().length, 1, 'still deferred initially');
+    await until(() => hcLaunches().length === 2, 2000, 'safety timer fires Home Chooser');
+    assert.equal((await t.s.call('POST', '/api/settings', { body: {} })).json.frame, '', 'overlay closed by safety timer');
+  } finally {
+    await t.stop();
+  }
+});
+
+test('overlay: its files are read ahead once Home+ says that nobody\'s at the remote', { skip: windows }, async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-ahead-')), hook = path.join(d, 'lginputhook'), log = path.join(d, 'luna.log');
+  const HOME = 'com.github.pbalazaar.homeplus';
+  fs.writeFileSync(path.join(d, 'apps.txt'), 'netflix|Netflix');
+  fs.mkdirSync(path.join(d, 'app', 'qml'), { recursive: true });
+  for (const f of ['ControlCenter.qml', 'ControlCenterView.qml']) fs.copyFileSync(path.join(ROOT, 'native/qml', f), path.join(d, 'app', 'qml', f));
+  fs.mkdirSync(hook); /* the Settings key is Home+'s */
+  fs.writeFileSync(path.join(hook, 'keybinds.json'), JSON.stringify({ 139: { action: 'exec', command: `sh ${path.join(hook, 'homeplus-settings.sh')}` } }));
+  const t = await startService(d, { HOMEPLUS_APP_DIR: path.join(d, 'app'), HOMEPLUS_INPUTHOOK_BINDS: path.join(hook, 'keybinds.json'),
+    HOMEPLUS_PREVIEW_LUNA_LOG: log, HOMEPLUS_PRELOAD_MS: '1500',
+    HOMEPLUS_PREVIEW_SUBSCRIPTIONS: JSON.stringify({ getForegroundAppInfo: [[0, { appId: 'netflix' }], [2500, { appId: HOME }]] }) });
+  const read = () => jsonLines(log).filter((c) => c.uri === LAUNCH && c.params.params.preload);
+  const event = async (name) => { /* the launcher's own poll, until it hears that */
+    for (let i = 0; i < 20; i++) if ((await t.call('GET', '/api/events?wait=1')).json.events.includes(name)) return true;
+    return false;
+  };
+  try {
+    assert.ok(await event('rest'), 'asked as Home+ comes to the front');
+    assert.ok(jsonLines(log).some((c) => c.said && c.said.appId === HOME), 'not while another app is');
+    assert.equal(read().length, 0, 'and waited for');
+    assert.deepEqual((await t.call('POST', '/api/overlay', { body: { event: 'rest' } })).json, { returnValue: true });
+    await until(() => read().length, 3000, 'the files to be read');
+    await t.call('POST', '/api/overlay', { body: { event: 'rest' } });
+    await sleep(200);
+    assert.equal(read().length, 1, 'once');
+  } finally {
+    await t.stop();
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  }
 });

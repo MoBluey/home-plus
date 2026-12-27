@@ -12,7 +12,8 @@
 void cc_list_texts(void)
 {
     tex_free(&S.cc.list_title);
-    S.cc.list_title = text_render(S.f_semi, 24, S.cc.list == 1 ? "Picture Mode" : "Inputs", 0, &S.cc.ltw, &S.cc.lth);
+    S.cc.list_title = text_fit(S.f_semi, CC_BIG(24), 24, S.cc.list == 1 ? T("Picture Mode") : T("Inputs"), 4 * CC_U + 3 * CC_G - 76,
+                               &S.cc.ltw, &S.cc.lth); /* (in the grid's place, as far from its ends as a row's words) */
     S.cc.list_n = S.cc.list == 1 ? S.cc.nmodes : S.cc.ninputs;
     if (S.cc.list_n > 24) S.cc.list_n = 24;
     for (int i = 0; i < 24; i++) {
@@ -20,9 +21,15 @@ void cc_list_texts(void)
         tex_free(&S.cc.list_val[i]);
         if (i >= S.cc.list_n) continue;
         const char *name = S.cc.list == 1 ? S.cc.modes[i].name : S.cc.inputs[i].name;
-        const char *val = S.cc.list == 1 ? (i == S.cc.mode ? "\xE2\x9C\x93" : "") : S.cc.inputs[i].plugged ? "" : "Nothing Connected";
-        S.cc.list_row[i] = text_render(S.f_medium, CC_LIST_PX, name, 300, &S.cc.lrw[i], &S.cc.lrh[i]);
-        if (val[0]) S.cc.list_val[i] = text_render(S.f_medium, val[0] == '\xE2' ? CC_LIST_PX : CC_DETAIL_PX, val, 0, &S.cc.lvw[i], &S.cc.lvh[i]);
+        int tick = S.cc.list == 1 && i == S.cc.mode; /* the mode in use; an input with nothing on it says so, in smaller words */
+        const char *val = tick ? "\xE2\x9C\x93" : S.cc.list == 1 || S.cc.inputs[i].plugged ? "" : T("Nothing Connected");
+        int room = 4 * CC_U + 3 * CC_G - 28 - 2 * 24; /* (draw_cc_list: the row's, less what its value takes) */
+        if (val[0]) {
+            int px = tick ? CC_LIST_PX : CC_DETAIL_PX;
+            S.cc.list_val[i] = text_fit(S.f_medium, LIST_BIG(px), px, val, 200, &S.cc.lvw[i], &S.cc.lvh[i]);
+            room -= S.cc.lvw[i] + 16;
+        }
+        S.cc.list_row[i] = text_fit(S.f_medium, LIST_BIG(CC_LIST_PX), CC_LIST_PX, name, room < 300 ? room : 300, &S.cc.lrw[i], &S.cc.lrh[i]);
     }
 }
 
@@ -43,7 +50,7 @@ static void cc_gallery_build(void)
     for (int i = 0; i < MAX_CAT; i++) tex_free(&S.cc.gal_label[i][0]), tex_free(&S.cc.gal_label[i][1]);
     for (int i = 0; i < 6; i++) tex_free(&S.cc.gal_head[i]);
     tex_free(&S.cc.list_title);
-    S.cc.list_title = text_render(S.f_semi, 24, "Add a Control", 0, &S.cc.ltw, &S.cc.lth);
+    S.cc.list_title = text_fit(S.f_semi, CC_BIG(24), 24, T("Add a Control"), GAL_W - 2 * GAL_PAD, &S.cc.ltw, &S.cc.lth);
     float cw = (GAL_W - 2 * GAL_PAD) / 4.0f, y = GAL_HEAD;
     const char *group = "";
     int col = 0;
@@ -54,7 +61,8 @@ static void cc_gallery_build(void)
         if (strcmp(e->group, group) && S.cc.gal_nhead < 6) { /* a new group: its name, under the last one's controls */
             if (S.cc.gal_n) y += GAL_ROW;
             group = e->group;
-            S.cc.gal_head[S.cc.gal_nhead] = text_render(S.f_semi, 22, group, 0, &S.cc.gal_hw[S.cc.gal_nhead], &S.cc.gal_hh[S.cc.gal_nhead]);
+            S.cc.gal_head[S.cc.gal_nhead] = text_render(S.f_semi, 22, group, GAL_W - 2 * GAL_PAD - 8, &S.cc.gal_hw[S.cc.gal_nhead],
+                                                        &S.cc.gal_hh[S.cc.gal_nhead]);
             S.cc.gal_hy[S.cc.gal_nhead++] = y;
             y += GAL_GROUP;
             col = 0;
@@ -66,20 +74,17 @@ static void cc_gallery_build(void)
         S.cc.gal_cat[k] = i;
         S.cc.gal_x[k] = GAL_PAD + col * cw + (cw - GAL_BTN) / 2;
         S.cc.gal_y[k] = y;
-        int room = (int)cw - GAL_NAME_GAP, w0, h0, split = -1, best = 1 << 30;
-        Tex *t = text_render(S.f_medium, GAL_NAME_PX, e->title, 0, &w0, &h0);
-        tex_free(&t);
+        int room = (int)cw - GAL_NAME_GAP, w0 = text_width(S.f_medium, GAL_NAME_PX, e->title), split = -1, best = 1 << 30;
         for (const char *sp = e->title; w0 > room && (sp = strchr(sp, ' ')); sp++) { /* two lines: the split whose longer line is shortest */
-            char first[48];
-            int w1, w2, h;
-            snprintf(first, sizeof first, "%.*s", (int)(sp - e->title), e->title);
-            t = text_render(S.f_medium, GAL_NAME_PX, first, 0, &w1, &h), tex_free(&t);
-            t = text_render(S.f_medium, GAL_NAME_PX, sp + 1, 0, &w2, &h), tex_free(&t);
+            char first[sizeof e->title];
+            text_fmt(first, sizeof first, "%.*s", (int)(sp - e->title), e->title);
+            int w1 = text_width(S.f_medium, GAL_NAME_PX, first);
+            int w2 = text_width(S.f_medium, GAL_NAME_PX, sp + 1);
             if ((w1 > w2 ? w1 : w2) < best) best = w1 > w2 ? w1 : w2, split = (int)(sp - e->title);
         }
         if (split >= 0) { /* "Dynamic" / "Tone Mapping" */
-            char first[48];
-            snprintf(first, sizeof first, "%.*s", split, e->title);
+            char first[sizeof e->title];
+            text_fmt(first, sizeof first, "%.*s", split, e->title);
             S.cc.gal_label[k][0] = text_render(S.f_medium, GAL_NAME_PX, first, room, &S.cc.gal_lw[k][0], &S.cc.gal_lh[k][0]);
             S.cc.gal_label[k][1] = text_render(S.f_medium, GAL_NAME_PX, e->title + split + 1, room, &S.cc.gal_lw[k][1], &S.cc.gal_lh[k][1]);
         } else {
@@ -94,6 +99,7 @@ static void cc_gallery_build(void)
 static void cc_gallery_move(int dx, int dy)
 {
     int cur = S.cc.list_index, best = -1;
+    if (S.cc.gal_n <= 0 || cur < 0 || cur >= S.cc.gal_n) return;
     float bd = 1e9f;
     for (int k = 0; k < S.cc.gal_n; k++) {
         float ax = S.cc.gal_x[k] - S.cc.gal_x[cur], ay = S.cc.gal_y[k] - S.cc.gal_y[cur];
@@ -139,7 +145,7 @@ void cc_list_ok(void)
 {
     int i = S.cc.list_index;
     if (S.cc.list == 3) { /* add it: the gallery closes, and it has the focus */
-        if (i < S.cc.gal_n) {
+        if (i >= 0 && i < S.cc.gal_n) {
             S.cc.list = 0;
             cc_add(S.cc.gal_cat[i]);
         }
@@ -156,16 +162,40 @@ void cc_list_ok(void)
     }
 }
 
+/* Pointer hit-test over the Control Center's list or gallery (1: over an actionable item). */
+int cc_list_pointer(float mx, float my, int apply)
+{
+    cc_pointer_coords(&mx, &my);
+    if (S.cc.list == 3) {
+        float x = RIGHT - GAL_W, y = cc_grid_y(), cw = (GAL_W - 2 * GAL_PAD) / 4.0f;
+        for (int k = 0; k < S.cc.gal_n; k++) {
+            float cx = x + S.cc.gal_x[k] + GAL_BTN / 2.0f, by = y + S.cc.gal_y[k];
+            if (mx >= cx - cw / 2 && mx < cx + cw / 2 && my >= by - 8 && my < by + GAL_ROW - 12) {
+                if (apply) S.cc.list_index = k;
+                return 1;
+            }
+        }
+        return 0;
+    }
+    float x = cc_grid_x(), y = cc_grid_y(), w = 4 * CC_U + 3 * CC_G;
+    int rows = S.cc.list_n < CC_LIST_ROWS ? S.cc.list_n : CC_LIST_ROWS;
+    float step = CC_LIST_ROW_H + CC_LIST_GAP;
+    if (mx < x + 14 || mx >= x + w - 14 || my < y + CC_LIST_HEAD) return 0;
+    float r = (my - (y + CC_LIST_HEAD)) / step;
+    int row = (int)floorf(r), i = S.cc.list_first + row;
+    if (row < 0 || row >= rows || i >= S.cc.list_n || r - row > CC_LIST_ROW_H / step) return 0;
+    if (apply) S.cc.list_index = i;
+    return 1;
+}
+
 /* A list control's list, in the Control Center's place: its name, then the choices (the one on
- * ticked; inputs with nothing behind them say so). in: how far in the panel is (cc_slide) */
-void draw_cc_list(float a, float in)
+ * ticked; inputs with nothing behind them say so). */
+void draw_cc_list(float a)
 {
     float x = cc_grid_x(), y = cc_grid_y(), w = 4 * CC_U + 3 * CC_G;
-    x += cc_slide(in, x);
     int rows = S.cc.list_n < CC_LIST_ROWS ? S.cc.list_n : CC_LIST_ROWS;
     const float rh = CC_LIST_ROW_H, gap = CC_LIST_GAP, head = CC_LIST_HEAD;
     float h = head + (rows ? rows * (rh + gap) - gap : 40) + 14;
-    if (!S.reduce_motion) y -= 12 * (1 - a); /* it settles in */
     r_shadow(x, y, w, h, 34, 30, 12, 0.35f * a);
     panel(0, x, y, w, h, 34, 1, 0, a);
     Uint8 al = (Uint8)(255 * a);
@@ -186,11 +216,9 @@ void draw_cc_list(float a, float in)
 
 /* The gallery, in the Control Center's place: its name, each group's name, and the controls on offer
  * as round buttons with their names under them; the focused one white, like the controls themselves */
-void draw_cc_gallery(float a, float in)
+void draw_cc_gallery(float a)
 {
     float x = RIGHT - GAL_W, y = cc_grid_y(), w = GAL_W, h = S.cc.gal_h;
-    x += cc_slide(in, x);
-    if (!S.reduce_motion) y -= 12 * (1 - a); /* it settles in */
     r_shadow(x, y, w, h, 34, 30, 12, 0.35f * a);
     panel(0, x, y, w, h, 34, 1, 0, a);
     Uint8 al = (Uint8)(255 * a);
@@ -201,7 +229,9 @@ void draw_cc_gallery(float a, float in)
     if (!S.cc.gal_n) { /* nothing left to add */
         static Tex *none;
         static int nw, nh;
-        if (!none) none = text_render(S.f_medium, 20, "Every control this TV has is placed.", 0, &nw, &nh);
+        static unsigned seen; /* (made again in another language) */
+        if (lang_stale(&seen)) tex_free(&none);
+        if (!none) none = text_render(S.f_medium, 20, T("Every control this TV has is placed."), GAL_W - 2 * GAL_PAD, &nw, &nh);
         draw_text(none, nw, nh, x + (w - nw) / 2, y + GAL_HEAD + 14, (Uint8)(TEXT_SECONDARY * al / 255));
     }
     for (int k = 0; k < S.cc.gal_n; k++) {

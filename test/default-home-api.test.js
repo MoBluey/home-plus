@@ -1,7 +1,6 @@
 'use strict';
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const remove = require('../service/remove');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -21,7 +20,7 @@ async function fixture(mode) {
     calls: () => fs.readFileSync(log, 'utf8').trim().split('\n').map((x) => JSON.parse(x)),
     async close() {
       try { await svc.call('POST', '/api/home', { body: { defaultHome: false } }); } finally {
-        await svc.stop(); remove.rmSync(dir, { recursive: true, force: true });
+        await svc.stop(); fs.rmSync(dir, { recursive: true, force: true });
       }
     }
   };
@@ -44,7 +43,9 @@ test('actual Home API confirms both settings and keeps explicit LG Home usable',
     assert.equal(t.calls().filter((c) => c.t >= at && c.uri.endsWith('/launch') && c.params.id === APP).length, 0);
     const settings = await t.svc.call('POST', '/api/settings', { body: {} });
     const rows = settings.json.pages.find((x) => x.id === 'remote').rows;
-    assert.deepEqual(rows.slice(0, 3).map((x) => x.label), ['Home Button', 'Default Home App', 'Open Home+ at Startup']);
+    assert.deepEqual(rows.slice(0, 2).map((x) => [x.label, x.value]), [['Home Button', 'Home+'], ['Open Home+ at Startup', 'On']]);
+    assert.equal(rows.some((x) => x.id === 'defaultHome'), false, 'advanced options stay in the launcher');
+    assert.equal(rows.find((x) => x.id === 'remoteAdvanced').page, 'remoteAdvanced');
     assert.equal(rows.some((x) => x.id === 'noFlash'), false);
     r = await t.svc.call('POST', '/api/home', { body: { defaultHome: false } });
     assert.equal(r.json.mode, 'off'); assert.equal(r.json.defaultHomeEnabled, false); assert.equal(r.json.startupEnabled, true);

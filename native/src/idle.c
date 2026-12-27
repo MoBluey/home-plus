@@ -20,6 +20,7 @@
  * (network results) write to. While hidden it still pumps SDL every 100 ms:
  * LG's SDL finishes SAM's relaunch, i.e. the Home button, in SDL_PumpEvents. */
 #define HIDDEN_PUMP_MS 100
+#define CLOCK_SET 1735689600 /* 2025. A TV that has just come on says less until its network has told it the time */
 
 static int wake_pipe[2] = { -1, -1 };
 
@@ -73,7 +74,7 @@ int wait_event(SDL_Event *e, int timeout_ms, int drew)
     return SDL_PollEvent(e);
 }
 
-/* How long the loop may sleep: until what's due next (a retry, a Trakt check, a
+/* How long the loop may sleep: until what's due next (a retry, a Trakt or YouTube check, a
  * long press, the toast ending, the next OLED stage, closing the audio, the
  * next minute for the clock and pixel orbit while something is on screen), or
  * the hidden pump. -1 = until something happens. */
@@ -98,23 +99,51 @@ int next_wake_ms(void)
      * picture comes, which wakes the loop) */
     if (turn && (Sint32)(turn - S.drawn_at) <= 0) turn = 0;
     if (page && (Sint32)(page - S.drawn_at) <= 0) page = 0;
-    Uint32 due[12] = { visible ? S.updates_poll : 0, S.setup_retry, S.next_retry, S.trakt_poll, S.media_poll, S.ok_down && !S.ok_long ? S.ok_down + LONG_PRESS_MS : 0, turn,
-                      S.toast_tex && S.toast_until > now ? S.toast_until : 0,
+    /* The Home-button trial shows whole seconds. Anchor its next tick to the
+     * last drawing, so it's still due when the loop checks again after waking. */
+    Uint32 trial = 0;
+    if (visible && S.trial_end) {
+        Sint32 left = (Sint32)(S.trial_end - S.drawn_at);
+        trial = left > 0 ? S.trial_end - ((left - 1) / 1000) * 1000 : S.trial_end;
+    }
+    Uint32 due[] = { trial,
+                      visible && S.spoken ? S.speak_due : 0,
+                      visible && S.setup == SETUP_DONE && S.onboarded ? S.updates_poll : 0,
+                      S.setup_retry, S.next_retry, S.trakt_poll, S.youtube_poll, S.media_poll,
+                      S.ok_down && !S.ok_long ? (S.ok_down + HOLD_MS) | 1 : 0, turn, visible ? S.pics_again : 0,
+                      S.toast_tex && (Sint32)(S.toast_until - now) > 0 ? S.toast_until : 0,
                       S.offscreen || S.idle_stage >= 2 ? 0 : idle_due(dim_ms, off_ms),
-                      snd_active() ? now + 1000 : 0, visible ? now + (60000 - now % 60000) : 0, page };
+                      snd_active() ? (now + 1000) | 1 : 0,
+                      visible && !S.orbit_off ? (now + (60000 - now % 60000)) | 1 : 0, page,
+                      visible && S.rest_asked && now - S.last_input < REST_MS ? (S.last_input + REST_MS) | 1 : 0,
+                      S.launching ? (S.launch_at + 10000) | 1 : 0,
+                      S.recents.open && S.recents.empty_at ? (S.recents.empty_at + 500) | 1 : 0,
+                      S.recents.zooming ? (S.recents.zoom_at + 10000) | 1 : 0 };
     int wait = -1;
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < (int)(sizeof due / sizeof *due); i++) {
         if (!due[i]) continue;
         int d = (Sint32)(due[i] - now) > 0 ? (int)(due[i] - now) : 0;
         if (wait < 0 || d < wait) wait = d;
     }
-    if (visible) { /* the clock's next minute */
+    if (visible) { /* the clock's next minute; one that isn't set yet, as the TV starts, may be any moment */
         time_t tt = time(NULL);
-        int d = (60 - (int)(tt % 60)) * 1000 + 5;
+        int d = tt < CLOCK_SET ? 1000 : (60 - (int)(tt % 60)) * 1000 + 5;
         if (wait < 0 || d < wait) wait = d;
     }
     if (S.offscreen && (wait < 0 || wait > HIDDEN_PUMP_MS)) wait = HIDDEN_PUMP_MS;
     return wait;
+}
+
+/* LG's compositor reads the Control Center's files ahead, for the panel over other apps, and nothing on screen moves while it
+ * does: 0.4 s on the C3. So the service asks first (its event "rest"), and it's told here, with nothing moving, once nothing
+ * has been pressed for REST_MS, no app is on its way and the Top Shelf isn't about to turn. */
+void rest_tell(void)
+{
+    Uint32 now = SDL_GetTicks();
+    Sint32 turn = S.rail_next ? (Sint32)(S.rail_next - now) : 0; /* (past: it waits for a picture, however long that takes) */
+    if (!S.rest_asked || S.offscreen || S.launching || now - S.last_input < REST_MS || (turn > 0 && turn < 1500)) return;
+    S.rest_asked = 0;
+    net_post("/api/overlay", "{\"event\":\"rest\"}", 0);
 }
 
 /* Another app is in front: free the big pictures except the one on show (they
@@ -135,6 +164,8 @@ static void release_images(void)
         if (it->bg_tex) tex_free(&it->bg_tex), it->bg_state = 0;
         if (it->logo_tex) tex_free(&it->logo_tex), it->logo_state = 0;
     }
+    wall_release(wall_wanted());
+    text_forget();
 }
 
 /* Back from an app opened from Home+, the home screen is as it was left, the focus on what opened the app (as
@@ -157,6 +188,7 @@ void go_offscreen(void)
 {
     if (S.offscreen) return;
     S.ptr_entry = 0;
+    S.ok_down = S.ok_long = S.ptr_press = S.ptr_dismiss = 0;
     S.offscreen = 1;
     S.hidden_at = SDL_GetTicks();
     S.keys_until = 0;
@@ -186,6 +218,7 @@ void hidden_idle(Uint32 now)
 
 void come_back(void)
 {
+    int was_offscreen = S.offscreen;
     if (S.offscreen) { /* the first frame back is the screen at rest (nothing catches up on screen), coming into focus */
         pointer_home();
         S.settle = 1;
@@ -198,9 +231,12 @@ void come_back(void)
     S.idle_stage = 0;
     perf_check();
     perf_back();
-    if (S.setup == SETUP_DONE) request_data();
+    if (S.setup == SETUP_DONE) { /* once a return: two to four events say it, one after another */
+        if (was_offscreen || !S.asked_all_at || (Sint32)(SDL_GetTicks() - S.asked_all_at) > 1000) request_data();
+    }
     /* only a setup that stopped on an error starts over; one in progress carries on */
     else if (S.setup == SETUP_NO_HBC || S.setup == SETUP_DENIED || S.setup == SETUP_FAILED || S.setup == SETUP_OLD) setup_retry_now();
+    if (was_offscreen) origin_back(); /* Stremio Origin showing its code: it's typed here */
 }
 
 /* Any input resets the OLED idle timer. Returns 1 when it only woke a dark

@@ -2,11 +2,13 @@
 #include "luna.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <SDL.h>
 
@@ -51,11 +53,17 @@ void luna_diag(const char *fmt, ...)
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
     fprintf(stderr, "homeplus: %s\n", line);
-    FILE *f = fopen("/tmp/homeplus-native.log", "a");
-    if (!f) return;
+    int fd = open("/tmp/homeplus-native.log", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    FILE *f = fdopen(fd, "a");
+    if (!f) {
+        close(fd);
+        return;
+    }
     time_t t = time(NULL);
-    char ts[32];
-    strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S", gmtime(&t));
+    struct tm tm;
+    char ts[32] = "";
+    if (gmtime_r(&t, &tm)) strftime(ts, sizeof ts, "%Y-%m-%dT%H:%M:%S", &tm);
     fprintf(f, "%s %s\n", ts, line);
     fclose(f);
 }
@@ -73,10 +81,9 @@ static int luna_init(void)
     if (L.tried) return L.ok;
     L.tried = 1;
     void *ls = dlopen("libluna-service2.so.3", RTLD_NOW | RTLD_GLOBAL);
-    const char *why = ls ? NULL : dlerror();
-    void *gl = dlopen("libglib-2.0.so.0", RTLD_NOW | RTLD_GLOBAL);
-    if (!why && !gl) why = dlerror();
+    void *gl = ls ? dlopen("libglib-2.0.so.0", RTLD_NOW | RTLD_GLOBAL) : NULL;
     if (!ls || !gl) {
+        const char *why = dlerror(); /* (of the one that failed: good until the next dlopen) */
         luna_diag("luna: libraries not available (%s)", why ? why : "?");
         return 0;
     }
@@ -162,7 +169,7 @@ int luna_call(const char *uri, const char *payload, int timeout_ms, char **out)
         rc = 0;
     } else {
         Uint32 until = SDL_GetTicks() + (Uint32)timeout_ms;
-        while (!rp->done && SDL_GetTicks() < until) {
+        while (!rp->done && (Sint32)(until - SDL_GetTicks()) > 0) {
             if (!L.Iteration(L.ctx, 0)) SDL_Delay(10);
         }
         if (!rp->done) {

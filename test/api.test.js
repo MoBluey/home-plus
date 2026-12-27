@@ -1,7 +1,6 @@
-/* The service's local HTTP API, end to end: the real service.js on the preview harness's
+/* The service's local HTTP API, end to end: the real service on the preview harness's
  * stand-in webOS (tools/native-preview/harness.js), with its mock Stremio library and TMDB.
- * It runs on its own port with its config in a temporary folder, so no root is needed.
- * HOMEPLUS_SERVICE_NODE runs it with another Node, including webOS 22/23's Node 12 (CI does). */
+ * It runs on its own port with its config in a temporary folder, so no root is needed. */
 'use strict';
 
 const test = require('node:test');
@@ -10,7 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const http = require('http');
-const { mockServer, startService, sleep, until } = require('./helpers');
+const { mockServer, startService, sleep, until, jsonLines } = require('./helpers');
 
 const ROOT = path.join(__dirname, '..');
 let svc, dir;
@@ -38,7 +37,7 @@ test.after(async () => {
 test('api: /api/status answers without the token (the launcher asks before it has one)', async () => {
   const r = await call('GET', '/api/status', { auth: false });
   assert.equal(r.status, 200);
-  assert.equal(r.json.version, JSON.parse(fs.readFileSync(path.join(ROOT, 'service/package.json'), 'utf8')).version);
+  assert.equal(r.json.version, JSON.parse(fs.readFileSync(path.join(ROOT, 'native/appinfo.json'), 'utf8')).version);
   assert.equal(r.json.token, true, 'the token file was written');
   assert.equal(r.json.id, 'com.github.pbalazaar.homeplus.service', 'which service this is: the old Home+\'s answers on the same port');
   assert.equal(r.json.tmdbConfigured, true, 'the first status response lets the launcher load provider titles immediately');
@@ -60,15 +59,35 @@ test('api: the welcome steps: done once finished or skipped; an install that ans
 test('api: everything else needs the token', async () => {
   assert.equal((await call('GET', '/api/apps', { auth: false })).status, 403);
   assert.equal((await call('GET', '/api/apps', { headers: { 'X-Homeplus-Token': 'wrong' } })).status, 403);
+  /* the inputs' row off (the default): the list is as it was before the row, no inputs in it */
+  const off = await call('GET', '/api/apps');
+  assert.equal(off.status, 200);
+  assert.deepEqual(off.json.apps.filter((a) => a.input), [], 'the row off: no inputs, so the home screen is as before');
+  assert.equal((await call('POST', '/api/prefs', { body: { inputsRow: true } })).status, 200);
   const r = await call('GET', '/api/apps');
+  await call('POST', '/api/prefs', { body: { inputsRow: false } });
   assert.equal(r.status, 200);
-  assert.deepEqual(r.json.apps.map((a) => a.id).sort(), ['netflix', 'stremio', 'youtube']);
+  const apps = r.json.apps.filter((a) => !a.input), inputs = r.json.apps.filter((a) => a.input);
+  assert.deepEqual(apps.map((a) => a.id).sort(), ['netflix', 'stremio', 'youtube']);
+  /* the inputs with something plugged in, first, for the row above the apps (the stand-in TV has HDMI 2 in use, and
+   * an AV receiver on HDMI 3 with a player behind it: a capsule of its own, after the receiver's) */
+  assert.deepEqual(inputs.map((a) => a.id), ['com.webos.app.livetv', 'com.webos.app.hdmi2', 'com.webos.app.hdmi3', 'com.webos.app.hdmi3#11#2300']);
+  assert.deepEqual(inputs.slice(2).map((a) => a.title), ['Receiver', 'Blu-ray'], 'the receiver by its own name, the player by its own');
+  assert.equal(inputs[3].listed, false);
+  assert.equal(inputs[3].place, -1);
+  assert.equal(r.json.apps[0].id, 'com.webos.app.livetv');
+  assert.equal(inputs[1].removable, false);
+  assert.equal(inputs[1].title, 'PS5', 'one name: what\'s plugged in, not the port\'s with it');
+  assert.equal(inputs[1].device, '');
+  assert.equal(inputs[0].listed, false, 'Live TV is no app to show: no tile while the row is off');
 });
 
 test('api: web pages and other hosts are turned away, even with the token', async () => {
   assert.equal((await call('GET', '/api/apps', { headers: { Origin: 'http://example.com' } })).status, 403);
   assert.equal((await call('GET', '/api/status', { auth: false, headers: { Origin: 'http://example.com' } })).status, 403);
   assert.equal((await call('GET', '/api/apps', { headers: { Host: 'evil.example.com' } })).status, 403, 'DNS rebinding');
+  assert.equal((await call('GET', '/api/status', { auth: false, headers: { Host: 'evil.example.com' } })).status, 403, 'DNS rebinding on /api/status');
+  assert.equal((await call('POST', '/api/restart', { auth: false, headers: { Host: 'evil.example.com' } })).status, 403, 'DNS rebinding on /api/restart');
 });
 
 test('api: Continue Watching from Stremio, with every account\'s state for Settings', async () => {
@@ -82,6 +101,7 @@ test('api: Continue Watching from Stremio, with every account\'s state for Setti
   assert.equal(r.json.tmdb.configured, true);
   assert.equal(typeof r.json.jellyfin.connected, 'boolean');
   assert.equal(typeof r.json.plex.connected, 'boolean');
+  assert.equal(typeof r.json.emby.connected, 'boolean');
 });
 
 test('api: Top Shelf detail preference keeps the original Stremio list when off', async () => {
@@ -112,12 +132,47 @@ test('api: what\'s popular on a streaming app, and what\'s trending for an app w
   assert.equal((await call('GET', '/api/featured?app=nothing.installed')).json.items.length, 0);
 });
 
+test('api: an HDMI input webOS lists as an app says where in the list it is, for the launcher to keep it there', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-input-place-'));
+  fs.writeFileSync(path.join(d, 'apps.txt'), 'netflix|Netflix,com.webos.app.hdmi2|HDMI 2,youtube|YouTube');
+  const s = await startService(d);
+  try {
+    const ids = (await s.call('GET', '/api/apps')).json.apps.map((a) => a.id); /* the row off: as webOS lists them */
+    await s.call('POST', '/api/prefs', { body: { inputsRow: true } });
+    const apps = (await s.call('GET', '/api/apps')).json.apps, hdmi = apps.filter((a) => a.id === 'com.webos.app.hdmi2');
+    assert.equal(hdmi.length, 1);
+    assert.ok(hdmi[0].input && hdmi[0].listed);
+    assert.ok(ids.includes('com.webos.app.hdmi2'));
+    assert.equal(hdmi[0].place, ids.indexOf('com.webos.app.hdmi2'));
+  } finally {
+    await s.stop();
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('api: the launcher opens a player behind an AV receiver by the id the Control Center gives it', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-input-behind-'));
+  fs.writeFileSync(path.join(d, 'apps.txt'), 'netflix|Netflix');
+  const log = path.join(d, 'luna.log');
+  const s = await startService(d, { HOMEPLUS_PREVIEW_LUNA_LOG: log });
+  try {
+    const player = (await s.call('GET', '/api/control')).json.inputs.find((i) => i.label === 'Blu-ray');
+    assert.equal((await s.call('POST', '/api/launch', { body: { id: player.appId } })).json.returnValue, true);
+    const launches = jsonLines(log)
+      .filter((l) => l.uri === 'luna://com.webos.applicationManager/launch').map((l) => l.params);
+    assert.deepEqual(launches, [{ id: 'com.webos.app.hdmi3', params: { id: 'uniqueId', value: '11', PhysicalAddress: '2300' } }]);
+  } finally {
+    await s.stop();
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test('api: recommendation launches open the title without a search hint, or fall back to the app with its hint', async () => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-recommendation-api-'));
   fs.writeFileSync(path.join(d, 'apps.txt'), 'netflix|Netflix');
   const log = path.join(d, 'luna.log');
   const s = await startService(d, { HOMEPLUS_PREVIEW_RECOMMENDATIONS: '1', HOMEPLUS_PREVIEW_LUNA_LOG: log });
-  const lines = () => fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const lines = () => jsonLines(log);
   const launches = () => lines().filter((l) => l.uri === 'luna://com.webos.applicationManager/launch');
   const toasts = () => lines().filter((l) => l.uri.endsWith('/createToast'));
   try {
@@ -143,6 +198,26 @@ test('api: recommendation launches open the title without a search hint, or fall
     ]);
     await until(() => toasts().length, 5000, 'the fallback search hint');
     assert.deepEqual(toasts().map((l) => l.params.message), ['Search for the title']);
+  } finally {
+    await s.stop();
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('api: an app\'s own recommendations the owner hid give way to what\'s popular on it, and come back', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-recommendations-hidden-'));
+  fs.writeFileSync(path.join(d, 'apps.txt'), 'netflix|Netflix');
+  const s = await startService(d, { HOMEPLUS_PREVIEW_RECOMMENDATIONS: '1', HOMEPLUS_PREVIEW_TMDB: '1' });
+  try {
+    assert.equal((await s.call('GET', '/api/featured?app=netflix')).json.kind, 'recommendations');
+    const hid = await s.call('POST', '/api/prefs', { body: { hiddenRecommendations: ['netflix'] } });
+    assert.deepEqual(hid.json.hiddenRecommendations, ['netflix'], 'the launcher keeps the saved list');
+    const popular = (await s.call('GET', '/api/featured?app=netflix')).json;
+    assert.equal(popular.kind, 'popular');
+    assert.equal(popular.provider, 'Netflix');
+    assert.ok(popular.items.length >= 3);
+    await s.call('POST', '/api/prefs', { body: { hiddenRecommendations: [] } });
+    assert.equal((await s.call('GET', '/api/featured?app=netflix')).json.kind, 'recommendations');
   } finally {
     await s.stop();
     fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
@@ -191,6 +266,26 @@ test('api: the Control Center reads the TV and changes it', async () => {
   assert.equal((await call('GET', '/api/control')).json.sleepTimer, after.json.sleepTimer, 'and nothing changed');
 });
 
+test('api: on webOS 4.0 the Control Center has no Sleep Timer, and an older service turns the screen off', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-webos4-')), log = path.join(d, 'luna.log');
+  fs.writeFileSync(path.join(d, 'apps.txt'), 'netflix|Netflix');
+  const s = await startService(d, { HOMEPLUS_PREVIEW_WEBOS4: '1', HOMEPLUS_PREVIEW_LUNA_LOG: log });
+  try {
+    const st = (await s.call('GET', '/api/control')).json;
+    const there = (id) => st.catalog.find((c) => c.id === id).available;
+    assert.deepEqual([there('sleepTimer'), there('screenOff'), there('brightness')], [false, true, true]);
+    assert.equal((await s.call('POST', '/api/control', { body: { action: 'screenOff' } })).status, 200);
+    const asked = jsonLines(log).filter((c) => c.uri.endsWith('/turnOffScreen'));
+    assert.deepEqual(asked.map((c) => [c.uri, c.params]), [
+      ['luna://com.webos.service.tvpower/power/turnOffScreen', { standbyMode: 'active' }],
+      ['luna://com.webos.service.tv.power/turnOffScreen', { standbyMode: 'active' }]
+    ]);
+  } finally {
+    await s.stop();
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test('api: preferences are kept in the config file', async () => {
   await call('POST', '/api/prefs', { body: { clock24: true } });
   assert.equal((await call('GET', '/api/prefs')).json.clock24, true);
@@ -212,7 +307,7 @@ test('api: the Settings key binds through LG Input Hook, and only Home+\'s bind 
   assert.equal(binds()[139].action, 'exec');
   const script = path.join(dir, 'lginputhook', 'homeplus-settings.sh'); /* a plain command: LG Input Hook runs it without a shell */
   assert.equal(binds()[139].command, `sh ${script}`);
-  assert.match(fs.readFileSync(script, 'utf8'), /settings-key\.sh\n.*com\.webos\.app\.quicksettings/, 'LG\'s Quick Settings once Home+ is gone');
+  assert.match(fs.readFileSync(script, 'utf8'), /homeplus-key settings .*\n.*com\.webos\.app\.quicksettings/, 'LG\'s Quick Settings once Home+ is gone');
   assert.deepEqual(binds()[773], home, 'the Home key\'s bind stays');
   await call('POST', '/api/home', { body: { settingsKey: false } });
   assert.equal(binds()[139], undefined);
@@ -228,7 +323,7 @@ test('api: the Input key binds through LG Input Hook too, beside the Settings ke
   assert.deepEqual(on.json.inputKey, { available: true, on: true });
   const script = path.join(dir, 'lginputhook', 'homeplus-input.sh'); /* a plain command: LG Input Hook runs it without a shell */
   assert.deepEqual(binds()[241], { action: 'exec', command: `sh ${script}` });
-  assert.match(fs.readFileSync(script, 'utf8'), /input-key\.sh\n.*com\.webos\.app\.quickinputpicker/, 'LG\'s Input picker once Home+ is gone');
+  assert.match(fs.readFileSync(script, 'utf8'), /homeplus-key input .*\n.*com\.webos\.app\.quickinputpicker/, 'LG\'s Input picker once Home+ is gone');
   assert.equal(binds()[139].command, `sh ${path.join(dir, 'lginputhook', 'homeplus-settings.sh')}`, 'the Settings key\'s stays');
   await call('POST', '/api/home', { body: { inputKey: false } });
   assert.equal(binds()[241], undefined);
@@ -282,8 +377,7 @@ test('api: a TV service that never answers doesn\'t keep a request waiting', asy
 });
 
 test('api: a server that hangs up halfway through its reply doesn\'t keep Continue Watching waiting', async () => {
-  /* a second service, whose Stremio, Trakt and Jellyfin all hang up halfway through every reply: on
-   * Node 16 and newer such a reply never ended, and nor did the request for the shelf */
+  /* a second service, whose Stremio, Trakt and Jellyfin all hang up halfway through every reply */
   const cut = await mockServer(() => ({ cut: '{"result": [' }));
   const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-api-cut-'));
   fs.writeFileSync(path.join(d, 'apps.txt'), 'stremio|Stremio');
@@ -361,4 +455,39 @@ test('api: choosing LG default Home removes the Home+ binding but preserves star
   assert.equal(r.json.mode, 'off');
   assert.equal(r.json.startupEnabled, true);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), { 241: other });
+});
+
+test('api: persisted key-token works immediately at startup and readBody preserves split UTF-8 chunks', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-api-keytok-'));
+  fs.writeFileSync(path.join(d, 'apps.txt'), 'netflix|Netflix');
+  fs.mkdirSync(path.join(d, 'config'), { recursive: true });
+  const keyTok = '0123456789abcdef0123456789abcdef0123456789abcdef';
+  fs.writeFileSync(path.join(d, 'config', 'key-token'), keyTok);
+  const s = await startService(d, {
+    HOMEPLUS_PREVIEW_FOREGROUND: 'com.github.pbalazaar.homeplus'
+  });
+  try {
+    // Immediate POST /api/key using persisted key-token before the 1.5s homeModeTimer fires
+    const r = await s.call('POST', '/api/key', { auth: false, headers: { 'X-Homeplus-Token': keyTok }, body: { key: 'settings' } });
+    assert.equal(r.status, 200);
+    assert.deepEqual(r.json, { opened: 'controlCenter' });
+
+    // Multi-byte UTF-8 character ("é" = 0xc3 0xa9) split across TCP chunks in POST /api/log
+    const payload = Buffer.from(JSON.stringify({ message: 'café' }), 'utf8');
+    const splitAt = payload.indexOf(0xc3) + 1;
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1', port: s.port, path: '/api/log', method: 'POST',
+        headers: { 'X-Homeplus-Token': s.token, 'Content-Type': 'application/json', 'Content-Length': payload.length }
+      }, (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)); });
+      req.on('error', reject);
+      req.write(payload.slice(0, splitAt));
+      setTimeout(() => req.end(payload.slice(splitAt)), 20);
+    });
+    assert.equal(status, 200);
+    await until(() => fs.readFileSync(path.join(d, 'service.log'), 'utf8').includes('native: café'), 2000, 'UTF-8 log line');
+  } finally {
+    await s.stop();
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  }
 });

@@ -12,7 +12,7 @@ Item {
     function fail(what) { failures.push(what); console.error("qml-check: " + what); }
     function expect(ok, what) { if (!ok) fail(what); }
 
-    // sample state, as the service sends it (control.js: state())
+    // sample state, as the service sends it (control.c)
     readonly property var sample: ({
         controls: [
             { id: "power", size: "large", title: "Power Off", kind: "action", icon: "power", value: "", on: null, available: true },
@@ -41,6 +41,9 @@ Item {
 
     property int step: 0
     property int movedTo: -1
+    property int closeWait: 0
+    property int logMark: 0
+    property var marqueeProbe: null
     Timer {
         id: driver
         interval: 250
@@ -55,7 +58,7 @@ Item {
         case 0:
             expect(win.status === Loader.Ready, "ControlCenter.qml loads: " + win.sourceComponent);
             if (!w) return finish();
-            for (var f of ["ControlCenterView.qml", "SettingsPanel.qml", "RecentsStrip.qml", "Glass.qml", "Tint.qml", "Marquee.qml", "Sounds.qml"]) {
+            for (var f of ["ControlCenterView.qml", "SettingsPanel.qml", "RecentsStrip.qml", "Glass.qml", "FocusRing.qml", "Tint.qml", "Marquee.qml", "Sounds.qml"]) {
                 var c = Qt.createComponent(Qt.resolvedUrl("../../native/qml/" + f));
                 expect(c.status === Component.Ready, f + " compiles: " + c.errorString());
             }
@@ -66,6 +69,7 @@ Item {
             expect(!!v, "the panel is created");
             if (!v) return finish();
             expect(w.windowProperties["_WEBOS_ACCESS_POLICY_KEYS_BACK"] === "true", "Back is the panel's");
+            expect(/^\d{1,2}:\d\d (AM|PM)$/.test(v.clockText()), "the clock, as Home+ writes it: " + v.clockText());
             expect(v.focusIndex === 1, "the focus starts on Wi-Fi: " + v.focusIndex);
             v.move(0, 1); expect(v.focusIndex === 2, "Down: Screen Off");
             v.move(1, 0); expect(v.focusIndex === 2, "Right at the edge: nothing that way");
@@ -201,8 +205,9 @@ Item {
             expect(w.exited, "LG closing it without a reason closes it");
             relaunch({});
             break;
-        case 30: // the TV going to sleep: no animation, but the window waits for the service to hear it closed
+        case 30: // the TV going to sleep: no animation, hides immediately, and waits for the service to hear it closed
             w.lifeCycleStatus.close({ reason: "powerSuspend" });
+            expect(!w.shown, "the window hides before telling the service it closed");
             expect(!w.exited, "the window doesn't go before the service has heard it closed");
             break;
         case 31:
@@ -228,7 +233,7 @@ Item {
             expect(!!s, "Settings' panel is made");
             if (!s) return finish();
             expect(v.listKind === 4 && v.menu() === s, "it takes the controls' place");
-            expect(s.side && s.cat === 0 && s.pages.length === 6, "on its list of pages: " + s.pages.length);
+            expect(s.side && s.cat === 0 && s.pages.length === 7, "on its list of pages: " + s.pages.length);
             expect(s.hint.indexOf("Back closes Settings") >= 0, "the hint says what Back does: " + s.hint);
             s.move(0, 1); expect(s.cat === 1 && s.side, "Down shows the next page");
             s.move(0, -1); expect(s.cat === 0, "Up the one before");
@@ -265,19 +270,20 @@ Item {
         case 39:
             expect(s.rows.length === 3 && s.row.id === "look-tinted" && s.row.on, "picking Tinted ticks it, and its colours come: " + s.rows.length);
             s.move(0, 1); expect(s.row.kind === "tint", "its colours are a row");
-            s.showPage(0); s.change({ id: "refused" }, 1);
+            s.showPage(0); s.change({ id: "refused", closes: true }, 1);
             break;
         case 40:
             expect(s.problem === "The TV didn’t do that", "what the TV refused says so: " + s.problem);
+            expect(!v.closing, "and it stays open, though the row would have closed it");
             s.move(0, 1); expect(s.problem === "", "and that goes with the focus");
             v.keysTakeOver();
             expect(!v.pointerMoved(v, 100, 100), "a pointer lying still takes no focus");
-            expect(!v.pointerMoved(v, 108, 106), "ten pixels of hand movement leave keys in charge");
-            expect(v.pointerMoved(v, 112, 100), "twelve pixels enable pointing");
-            expect(v.pointerMoved(v, 113, 100), "and keeps it");
-            v.keysTakeOver(); expect(!v.pointerMoved(v, 113, 100), "until an arrow takes it back");
-            expect(!v.pointerMoved(v, 121, 106), "ten pixels after an arrow leave keys in charge");
-            expect(v.pointerMoved(v, 125, 100), "twelve pixels after an arrow restore pointing");
+            expect(!v.pointerMoved(v, 124, 118), "thirty pixels of hand movement leave keys in charge");
+            expect(v.pointerMoved(v, 140, 100), "forty pixels enable pointing");
+            expect(v.pointerMoved(v, 141, 100), "and keeps it");
+            v.keysTakeOver(); expect(!v.pointerMoved(v, 141, 100), "until an arrow takes it back");
+            expect(!v.pointerMoved(v, 165, 118), "thirty pixels after an arrow leave keys in charge");
+            expect(v.pointerMoved(v, 181, 100), "forty pixels after an arrow restore pointing");
             v.back(); expect(v.listKind === 0 && !v.closing, "Back from the list: the controls");
             v.back(); expect(v.closing, "Back again closes it");
             break;
@@ -300,10 +306,17 @@ Item {
             expect(v.solid, "and Reduce Transparency");
             expect(v.cc.reduceMotion === true, "and it's kept for the panel's next answers");
             s.ok(); s.move(0, -1); s.ok(); // and back
+            s.showPage(s.pageOf("about")); s.ok(); // About, a short list (its lines take the room), for the step after: laid out by then
             break;
         case 47:
             expect(!v.still && !v.solid, "turned off again too");
             expect(v.cc.frame !== "", "and frames it opened without start: the glass shows the picture again");
+            var edge = s.shown - 1; // the last row on show, with more below
+            expect(s.page.id === "about" && s.shown < 5 && s.shown < s.rows.length, "About's rows don't all fit: " + s.shown + " of " + s.rows.length);
+            expect(s.rowItems.itemAt(edge).opacity < 0.5, "the row at the list's edge dims while more lie beyond: " + s.rowItems.itemAt(edge).opacity);
+            for (var d = 0; d < edge; d++) s.move(0, 1);
+            expect(s.index === edge && s.first === 0, "the focus reaches it before the list moves: row " + s.index + ", first " + s.first);
+            expect(s.rowItems.itemAt(edge).opacity === 1, "and the row in focus is drawn in full there too: " + s.rowItems.itemAt(edge).opacity);
             s.showPage(3); s.ok();
             expect(s.row.kind === "home" && s.hint.indexOf("OK opens Home+") >= 0, "a row that leaves the video says so: " + s.hint);
             expect(s.page.body.split("\n").length === 2, "the page's words");
@@ -311,7 +324,9 @@ Item {
             expect(v.closing, "it closes");
             break;
         case 48:
+            break;
         case 49:
+            if (v && v.closing && !w.exited && ++closeWait < 3) step--; // software Mesa blur can add a frame while animating out
             break;
         case 50:
             expect(w.exited, "closed");
@@ -404,9 +419,459 @@ Item {
             log(function (got) {
                 expect(!got.some(function (g) { return g.body.event === "open" && g.body.app === "youtube"; }), "and asks nothing of the service");
             });
+            relaunch({}); // Home Button, with Home Chooser: its question opens under the panel
+            break;
+        case 73:
+            v.openSettings("remote");
+            break;
+        case 74:
+            expect(s.page.id === "remote" && !s.side && s.row.id === "homeButton", "the Remote page, on Home Button: " + s.row.id);
+            s.ok();
+            expect(!v.closing, "OK on it waits for the service");
+            break;
+        case 75:
+            expect(v.closing, "which has asked Home Chooser: the panel closes");
+            log(function (got) {
+                var asked = got.filter(function (g) { return g.url === "/api/settings" && g.body.row === "homeButton"; });
+                expect(asked.length === 1 && asked[0].body.dir === 1 && !("closes" in asked[0].body), "the panel asks for the row as for any other: " + JSON.stringify(asked));
+            });
+            break;
+        case 76:
+        case 77:
+            break;
+        case 78:
+            expect(w.exited, "closed");
+            // another language: the service sends the panel its own words with the launch (overlay.c: overlay_words)
+            relaunch({ words: { "Control Center": "Kontrollzentrum", "Edit Controls": "Steuerelemente bearbeiten", "Cancel": "Abbrechen",
+                                "No room for %s": "Für %1$s ist kein Platz", "%s is off": "%1$s ist zu 100 %% aus, %1$s!", "AM": "vorm.", "PM": "nachm.",
+                                "OK or → opens  ·  Back closes Settings": "OK oder → öffnet  ·  Zurück schließt die Einstellungen" } });
+            break;
+        case 79:
+            expect(v.tr("Cancel") === "Abbrechen", "a text is said in the language: " + v.tr("Cancel"));
+            expect(v.tr("Reset") === "Reset" && v.tr("toString") === "toString", "and one the language lacks, in English");
+            expect(v.tr("No room for %s", "Sound $& Mode") === "Für Sound $& Mode ist kein Platz", "a name fills the placeholder, as it is: " + v.tr("No room for %s", "Sound $& Mode"));
+            expect(v.tr("%s is off", "HDMI 1") === "HDMI 1 ist zu 100 % aus, HDMI 1!", "each time the translation has it, and a %% is a percent sign: " + v.tr("%s is off", "HDMI 1"));
+            expect(/^\d{1,2}:\d\d (vorm\.|nachm\.)$/.test(v.clockText()), "the clock says AM and PM in the language: " + v.clockText());
+            v.longPress();
+            expect(!!v.sheet && v.sheet.title === "Kontrollzentrum" && v.sheet.items.map(function (i) { return i.label; }).join() === "Steuerelemente bearbeiten,Abbrechen",
+                   "a sheet is in the language: " + (v.sheet ? v.sheet.title : "none"));
+            v.back();
+            v.openSettings("");
+            break;
+        case 80:
+            expect(!!s && s.hint === "OK oder → öffnet  ·  Zurück schließt die Einstellungen", "Settings' hint too: " + (s ? s.hint : "no panel"));
+            v.back(); v.back(); expect(v.closing, "Back closes it");
+            break;
+        case 81:
+        case 82:
+            break;
+        case 83:
+            expect(w.exited, "closed");
+            // Edge-case scenarios: Input key during edit/sheet/closing, Picture Mode async back race,
+            // dynamic component failure reporting, hold-OK / canLongPress, empty controls/lists,
+            // Settings tint bounds / empty page / open race / c.closes queue clear, Recents Reduce Motion, Marquee.
+            relaunch({});
+            break;
+        case 84:
+            // Picture Mode list fade-out keeps title (lastListKind) and async listOk() after Back does not hijack listKind
+            v.openList(1);
+            expect(v.listKind === 1 && v.lastListKind === 1, "Picture Mode sets lastListKind=1");
+            v.listOk(); // sends async pictureMode request
+            v.back();
+            expect(v.listKind === 0 && v.lastListKind === 1, "Back closes Picture Mode while keeping lastListKind=1 for fade-out");
+            // canLongPress() only applies on tiles in normal/edit grid, not in sheets/lists/picked/+
+            expect(v.canLongPress(), "canLongPress on normal tile");
+            v.longPress();
+            expect(!!v.sheet && !v.canLongPress(), "canLongPress false while sheet open");
+            v.sheetOk(); // enters edit mode
+            expect(v.editing && v.canLongPress(), "canLongPress true on tile in edit mode");
+            v.focusIndex = v.focusCount() - 2; // + slot
+            expect(!v.canLongPress(), "canLongPress false on + slot");
+            v.focusIndex = 1; v.ok(); // pick Wi-Fi
+            expect(v.picked === 1 && !v.canLongPress(), "canLongPress false while picked");
+            // Input key while editing + picked + sheet open cleans up sheet, drops picked, exits editing
+            v.openSheet("Temp", "", [{ label: "Cancel", act: "cancel" }], 0);
+            w.lifeCycleStatus.launch({ params: { again: "input" } });
+            expect(!v.sheet && v.picked === -1 && !v.editing && v.listKind === 2 && v.lastListKind === 2,
+                   "Input key clears sheet/picked/editing and opens Inputs");
+            // sheetOk() when sheet is already null is a safe no-op
+            v.sheetOk();
+            // Dynamic component load failure reports to service /api/log
+            expect(v.make("MissingPanel.qml") === null, "missing dynamic component returns null");
+            break;
+        case 85:
+            // Picture Mode async callback from case 84 has arrived by now: must NOT have yanked us out of Inputs (listKind=2)
+            expect(v.listKind === 2, "stale Picture Mode answer didn't yank listKind back to 1: " + v.listKind);
+            log(function (got) {
+                expect(got.some(function (g) { return g.url === "/api/log" && g.body.message && g.body.message.indexOf("MissingPanel.qml") >= 0; }),
+                       "dynamic component failure reported to /api/log");
+            });
+            // Input key while closing must not mutate listKind
+            v.back();
+            expect(v.listKind === 0, "Back from Inputs returns to grid");
+            v.close();
+            w.lifeCycleStatus.launch({ params: { again: "input" } });
+            expect(v.closing && v.listKind === 0, "Input key while closing doesn't reopen Inputs");
+            break;
+        case 86:
+        case 87:
+            break;
+        case 88:
+            expect(w.exited, "closed");
+            // Empty controls, empty picture modes, empty inputs
+            relaunch({ state: { controls: [], catalog: sample.catalog, picture: { mode: "", modes: [] }, inputs: [], sounds: false } });
+            break;
+        case 89:
+            expect(v.focusCount() === 0, "empty controls: focusCount is 0");
+            v.openList(1); v.ok(); v.back();
+            v.openList(2); v.ok(); v.back();
+            v.longPress(); v.sheetOk();
+            expect(v.editing && v.focusCount() === 2 && v.focusIndex === 0, "empty controls edit mode focuses + slot");
+            v.move(0, 1); expect(v.focusIndex === 1, "Down from + reaches Reset");
+            v.back(); expect(!v.editing, "Back exits edit mode on empty controls");
+            // Open Settings -> test tint bounds, empty page, open() race, and c.closes queue clearing
+            v.openSettings("display");
+            v.openSettings("tiles"); // second open before first finishes: latest must win
+            break;
+        case 90:
+            expect(!!s && s.page.id === "tiles" && !s.side, "Settings open() race: latest request wins (" + (s ? s.page.id : "none") + ")");
+            // Switch to tint row (Tinted is already active from case 38)
+            var tintRow = s.rowOf("tint");
+            expect(tintRow >= 0, "tint row present on App Tiles");
+            s.index = tintRow;
+            log(function (got) { logMark = got.length; });
+            break;
+        case 91:
+            // At colour 0, Left stays in pane and sends no redundant API call; Right steps to colour 1
+            s.move(-1, 0);
+            expect(!s.side && s.row.on === 0, "Left at first tint colour stays on tint row");
+            s.move(1, 0);
+            break;
+        case 92:
+            expect(s.row.on === 1, "Right stepped tint to colour 1: " + s.row.on);
+            // At last colour (1), Right sends no redundant API call
+            s.move(1, 0);
+            // Empty page guard: enter() on a page with no rows keeps side=true
+            s.pages = [{ id: "empty", name: "Empty", about: "", body: "", rows: [] }];
+            s.showPage(0);
+            s.enter();
+            expect(s.side && s.rows.length === 0, "enter() on empty Settings page stays on sidebar");
+            // c.closes clears any queued changes behind it
+            s.change({ id: "homeButton", closes: true }, 1);
+            s.change({ id: "dimAfter", closes: false }, 1);
+            break;
+        case 93:
+            expect(v.closing && s.changes.length === 0, "c.closes clears queued Settings changes and closes panel");
+            log(function (got) {
+                var after = got.slice(logMark);
+                var tints = after.filter(function (g) { return g.url === "/api/settings" && g.body.row === "tint"; });
+                expect(tints.length === 1 && tints[0].body.dir === 1, "tint edge presses sent no redundant API calls: " + JSON.stringify(tints));
+                expect(!after.some(function (g) { return g.url === "/api/settings" && g.body.row === "dimAfter"; }),
+                       "queued change after c.closes was dropped");
+            });
+            break;
+        case 94:
+        case 95:
+            break;
+        case 96:
+            expect(w.exited, "closed");
+            // Recents with Reduce Motion (still === true): gone() index shift + closeEverything() removes every card + empty timer stopped on reopen
+            var stillState = JSON.parse(JSON.stringify(sample));
+            stillState.reduceMotion = true;
+            relaunch({ state: stillState });
+            break;
+        case 97:
+            expect(v.still, "Reduce Motion active");
+            v.openRecents();
+            break;
+        case 98:
+            expect(!!r && r.count === 3 && r.index === 1, "Recents opened under Reduce Motion: count=" + (r ? r.count : -1));
+            // Removing card 0 while focus is on card 2 must shift focus to index 1 (same app)
+            r.index = 2;
+            r.gone("youtube");
+            expect(r.count === 2 && r.index === 1, "removing card before focus preserves focused card (count=" + r.count + ", index=" + r.index + ")");
+            // Close All under Reduce Motion (duration 0, synchronous gone()) must remove ALL remaining cards without skipping
+            r.closeEverything();
+            break;
+        case 99:
+            expect(r.count === 0, "closeEverything() under Reduce Motion removed all cards: " + r.count);
+            // Reopen immediately (before 500 ms empty timer fires): empty timer must be cancelled
+            r.open();
+            break;
+        case 100:
+        case 101:
+            break; // wait past 500 ms empty timer
+        case 102:
+            expect(v.listKind === 5 && r.count === 3, "reopening Recents cancelled stale empty timer: listKind=" + v.listKind + ", count=" + r.count);
+            // Marquee: overflows, layer.enabled respects visibility, text change resets off
+            var mc = Qt.createComponent(Qt.resolvedUrl("../../native/qml/Marquee.qml"));
+            marqueeProbe = mc.createObject(top, { width: 80, text: "A very long control title that overflows", running: true });
+            expect(!!marqueeProbe && marqueeProbe.overflows && marqueeProbe.layer.enabled, "Marquee overflows and enables layer when visible");
+            marqueeProbe.visible = false;
+            expect(!marqueeProbe.layer.enabled, "Marquee disables layer when hidden");
+            marqueeProbe.visible = true;
+            marqueeProbe.off = 25;
+            marqueeProbe.text = "Short";
+            expect(!marqueeProbe.overflows && marqueeProbe.off === 0, "Marquee resets off and overflows on short text");
+            marqueeProbe.destroy();
+            marqueeProbe = null;
+            // Immediate powerSuspend before 16 ms shown timer: window hides immediately and never sends opened after closed
+            log(function (got) { logMark = got.length; });
+            break;
+        case 103:
+            relaunch({});
+            win.item.lifeCycleStatus.close({ reason: "powerSuspend" });
+            expect(!win.item.shown, "immediate powerSuspend hides window at once");
+            break;
+        case 104:
+            expect(win.item.exited, "immediate powerSuspend exited");
+            log(function (got) {
+                var after = got.slice(logMark);
+                var closedAt = -1, openedAt = -1;
+                for (var k = 0; k < after.length; k++) {
+                    if (after[k].url === "/api/overlay" && after[k].body.event === "closed") closedAt = k;
+                    if (after[k].url === "/api/overlay" && after[k].body.event === "opened") openedAt = k;
+                }
+                expect(closedAt >= 0 && (openedAt < 0 || openedAt < closedAt), "shown timer did not send opened after closed");
+            });
+            relaunch({});
+            break;
+        case 105:
+            // A half-width control immediately below must win over a more distant centred one.
+            var boxes = [{ x: 0, y: 0, w: 200, h: 100 }, { x: 0, y: 110, w: 95, h: 90 }, { x: 0, y: 215, w: 200, h: 90 }];
+            expect(v.nearest(3, function (i) { return boxes[i]; }, 0, 0, 1) === 1, "Down reaches the adjacent control");
+            v.openSettings("remote");
+            break;
+        case 106:
+            w.call("settings", { current: true }, function (state) { s.load(state); });
+            break;
+        case 107:
+            expect(s.illustrated && s.shown === 6 && s.row.page === "homeButton", "Remote & Startup fits without scrolling");
+            s.move(0, 1);
+            expect(s.row.id === "startupHome" && s.row.kind === "step", "startup changes here");
+            s.showPage(s.pageOf("accessibility")); s.enter();
+            expect(s.illustrated && s.shown === 6 && s.rows.length === 8 && s.row.page === "presets", "six accessibility sections plus two quick toggles");
+            v.follow({ sounds: false, highContrast: true, largeText: 1, strongFocus: true, reduceMotion: true,
+                       spoken: true, slowRepeat: true, pointerOff: true, holdMs: 1000 });
+            s.move(0, 1);
+            v.run({ action: "refresh" }); // a fresh control state must retain the preferences
+            break;
+        case 108:
+            expect(v.strong && v.solid && v.still && s.shown === 4 && s.catFit === 8, "large text reflows both panes");
+            expect(v.pressMs === 1000 && !v.pointerEnabled && !v.pointerMoved(v, 800, 900), "hold and pointer options");
+            expect(v.allowArrow(false, 0) && !v.allowArrow(true, 200) && v.allowArrow(true, 250) && v.allowArrow(false, 255),
+                   "slow repeat leaves individual presses alone");
+            expect(v.announcement.indexOf("Text & Display") === 0, "announces the new selection");
+            break;
+        case 109:
+            log(function (got) {
+                var spoken = got.filter(function (g) { return g.url === "/api/speak"; });
+                expect(spoken.length === 1 && spoken[0].body.text.indexOf("Text & Display") === 0, "only the settled focus was spoken");
+            });
+            for (var n = 0; n < 4; n++) s.move(0, 1);
+            expect(s.row.page === "audioHints" && s.first === 2 && s.rowItems.itemAt(5).visible, "sixth row reachable with large text");
+            s.move(0, 1); s.move(0, 1);
+            expect(s.row.id === "reduceTransparency" && s.row.kind === "step" && s.first === 4, "in-place quick toggles stay reachable at bottom");
+            s.showPage(s.pageOf("about"));
+            expect(s.catFirst === 1, "the last category scrolls into view");
+            s.showPage(s.pageOf("remote")); s.enter();
+            v.follow({ sounds: false, largeText: 2, pointerSpeed: -1, hideHints: true });
+            expect(!v.announcement && v.pointerTravel === 80 && s.shown >= 3, "extra large type, speech off, less sensitive pointer");
+            v.follow({ sounds: false, pointerSpeed: 1 });
+            expect(v.pointerTravel === 20, "more sensitive pointer");
+            for (var m = 0; m < 4; m++) s.move(0, 1);
+            expect(s.row.page === "remoteGuide", "Learn Your Remote opens its own page");
+            s.ok();
+            expect(v.closing, "handoff closes the panel");
+            break;
+        case 110:
+            log(function (got) {
+                expect(got.some(function (g) { return g.url === "/api/overlay" && g.body.target === "remoteGuide"; }),
+                       "sent the remote guide target to the launcher");
+            });
+            break;
+        case 111: // Reduce Motion again: Up on a card closes that app. Its card is gone at once (the fly takes no time),
+            // and the app asked to close was the next one's, or none for the last card
+            var calm = JSON.parse(JSON.stringify(sample));
+            calm.reduceMotion = true;
+            relaunch({ state: calm });
+            break;
+        case 112:
+            v.openRecents();
+            break;
+        case 113:
+            expect(v.still && !!r && r.count === 3 && r.index === 1, "Recents under Reduce Motion, on Stremio: " + (r ? r.count + ", " + r.index : "none"));
+            if (!r) return finish();
+            r.move(0, -1); // Up closes Stremio, the one in the middle
+            expect(r.count === 2 && r.index === 1, "its card is gone at once: " + r.count + ", " + r.index);
+            break;
+        case 114: // (a step later: two requests sent together may reach the mock in either order)
+            r.move(0, -1); // and HDMI 1, now the last
+            expect(r.count === 1 && r.index === 0, "and the last one's: " + r.count + ", " + r.index);
+            break;
+        case 115:
+            log(function (got) {
+                var closes = got.filter(function (g) { return g.url === "/api/close" && !g.body.all; }).slice(-2);
+                expect(closes.length === 2 && closes[0].body.id === "stremio" && closes[1].body.id === "hdmi1",
+                       "with Reduce Motion, Up closes the app it was on: " + JSON.stringify(closes.map(function (g) { return g.body; })));
+            });
+            break;
+        case 116: // it opened with the last state the service knew; the TV's own is the answer to "opened"
+            v.close();
+            w.call("test", { opened: withValues({ network: "Another Wi-Fi", inputs: ["HDMI 1", "HDMI 2"] }) });
+            break;
+        case 117:
+            relaunch({});
+            expect(win.item.view.focusedText() === "Wi-Fi. Home Wi-Fi", "it opens with what it's given: " + win.item.view.focusedText());
+            break;
+        case 118:
+            expect(v.focusIndex === 1 && v.focusedText() === "Wi-Fi. Another Wi-Fi", "and has the TV's own a moment later, in place: " + v.focusedText());
+            expect(v.cc.frame === "" && v.cc.sounds === false, "with what only the opening said");
+            // OK on a control: its new value as soon as the TV has taken it, then what else changed with it
+            w.call("test", { control: [{ ms: 20, state: quick({ eyeComfort: "On" }) }, { ms: 300, state: withValues({ eyeComfort: "On", network: "A third Wi-Fi" }) }] });
+            v.focusIndex = v.find("eyeComfort");
+            break;
+        case 119:
+            v.ok();
+            break;
+        case 120:
+            expect(v.focusedText() === "Eye Comfort. On", "a control's new value at once: " + v.focusedText());
+            break;
+        case 121:
+        case 122:
+            break;
+        case 123:
+            v.focusIndex = v.find("network");
+            expect(v.focusedText() === "Wi-Fi. A third Wi-Fi", "then the state after it: " + v.focusedText());
+            log(function (got) {
+                var asked = got.filter(function (g) { return g.url === "/api/control"; }).slice(-2);
+                expect(asked.length === 2 && asked[0].body.quick === true && asked[0].body.value === "eyeComfort" && asked[1].body.action === "state",
+                       "asked for quick, then the state: " + JSON.stringify(asked.map(function (g) { return g.body; })));
+            });
+            // pressed twice, the first answered last: the second's value stays
+            w.call("test", { control: [{ ms: 500, state: quick({ sleepTimer: "10 min" }) }, { ms: 20, state: quick({ sleepTimer: "20 min" }) },
+                                       { ms: 20, state: withValues({ sleepTimer: "20 min" }) }, { ms: 20, state: withValues({ sleepTimer: "20 min" }) }] });
+            v.focusIndex = v.find("sleepTimer");
+            break;
+        case 124:
+            v.ok();
+            break;
+        case 125:
+            v.ok();
+            break;
+        case 126:
+        case 127:
+            break;
+        case 128:
+            expect(v.focusedText() === "Sleep Timer. 20 min", "an older answer doesn't undo a newer one: " + v.focusedText());
+            v.openList(2);
+            expect(v.listItems.length === 1, "its inputs: " + v.listItems.length);
+            v.take(withValues({ inputs: ["HDMI 4", "HDMI 1"] }), v.edits);
+            expect(v.listItems.length === 2 && v.listItems[v.listIndex].label === "HDMI 1 · PS5", "a new state changes the list on show, the focus on the same input: " + v.listIndex);
+            v.back();
+            // the Settings key again closes it, and it's gone once it's out of sight, before the animation's end
+            w.lifeCycleStatus.launch({ params: { again: "settings" } });
+            expect(v.closing && w.shown, "the Settings key again closes it");
+            v.shown = 0.5;
+            expect(w.shown, "on show while any of it can be seen");
+            v.shown = 0.01;
+            expect(!w.shown, "out of sight, the window goes");
+            break;
+        case 129:
+            expect(w.exited, "closed");
+            log(function (got) {
+                var last = got.filter(function (g) { return g.body.event === "closed"; });
+                expect(!last[last.length - 1].body.gone, "and says so");
+            });
+            relaunch();
+            win.item.lifeCycleStatus.launch({ params: { again: "settings", token: "t0ken", port: 47999 } });
+            break;
+        case 130:
+            log(function (got) {
+                var last = got.filter(function (g) { return g.body.event === "closed"; });
+                expect(last[last.length - 1].body.gone === true, "a key again with no panel there: the service is told, and opens one");
+            });
+            // a control the TV takes long over, and another used meanwhile: the state read before the slow one was done
+            // isn't the last word (the panel stayed on it until the next press)
+            w.call("test", { control: [{ ms: 900, state: quick({ sound: "TV Speaker" }) }, { ms: 20, state: quick({ sleepTimer: "10 min" }) },
+                                       { ms: 20, state: withValues({ sleepTimer: "10 min" }) },
+                                       { ms: 20, state: withValues({ sleepTimer: "10 min", sound: "TV Speaker", network: "A fourth Wi-Fi" }) }] });
+            break;
+        case 131:
+            relaunch({});
+            break;
+        case 132:
+            v.focusIndex = v.find("sound");
+            v.ok();
+            break;
+        case 133:
+            v.focusIndex = v.find("sleepTimer");
+            v.ok();
+            break;
+        case 134:
+            expect(v.focusedText() === "Sleep Timer. 10 min" && says(v, "sound") === "HDMI eARC", "the quick one shows while the slow one is on its way: " + v.focusedText());
+            break;
+        case 135:
+        case 136:
+        case 137:
+            break;
+        case 138:
+            expect(says(v, "sound") === "TV Speaker" && says(v, "network") === "A fourth Wi-Fi", "the slow one done, the TV's state is asked for again: " + says(v, "sound"));
+            // the same with its answer in full, as when the service has no state to put the change in
+            w.call("test", { control: [{ ms: 700, state: withValues({ sound: "HDMI ARC" }) }, { ms: 20, state: withValues({ sound: "TV Speaker", sleepTimer: "20 min" }) },
+                                       { ms: 20, state: withValues({ sound: "HDMI ARC", sleepTimer: "20 min" }) }] });
+            break;
+        case 139:
+            v.focusIndex = v.find("sound");
+            v.ok();
+            break;
+        case 140:
+            v.focusIndex = v.find("sleepTimer");
+            v.ok();
+            break;
+        case 141:
+            expect(v.focusedText() === "Sleep Timer. 20 min" && says(v, "sound") === "TV Speaker", "answered in full: " + v.focusedText());
+            break;
+        case 142:
+        case 143:
+            break;
+        case 144:
+            expect(says(v, "sound") === "HDMI ARC", "one in full that's late isn't shown, so it's asked for: " + says(v, "sound"));
+            // OK before the TV's own state is in, and refused: that state still comes
+            v.close();
+            w.call("test", { opened: withValues({ network: "Another Wi-Fi" }), openedMs: 700,
+                             control: [{ ms: 20, state: { returnValue: false } }, { ms: 20, state: withValues({ network: "Another Wi-Fi" }) }] });
+            break;
+        case 145:
+            relaunch({});
+            break;
+        case 146:
+            v.focusIndex = v.find("sleepTimer");
+            v.ok();
+            break;
+        case 147:
+            break;
+        case 148:
+            expect(v.problem !== "" && says(v, "network") === "Another Wi-Fi", "refused, it says so and shows how the TV is: " + says(v, "network"));
+            break;
+        case 149:
             finish();
             break;
         }
+    }
+
+    function withValues(values) { // the sample, with other values (inputs: the ports)
+        var state = JSON.parse(JSON.stringify(sample));
+        state.controls.forEach(function (c) { if (typeof values[c.id] === "string") c.value = values[c.id]; });
+        if (values.inputs) state.inputs = values.inputs.map(function (name) {
+            return { appId: "com.webos.app." + name.toLowerCase().replace(" ", ""), label: name, device: name === "HDMI 1" ? "PS5" : "", plugged: true };
+        });
+        return state;
+    }
+    function quick(values) { // the same, as the service answers an action at once
+        var state = withValues(values);
+        state.quick = true;
+        return state;
     }
 
     function relaunch(extra) { // a new window (LG's compositor makes one each time), launched with the sample and `extra`
@@ -416,6 +881,11 @@ Item {
         var params = { state: JSON.parse(JSON.stringify(sample)), token: "t0ken", port: 47999, frame: "" };
         for (var k in extra) params[k] = extra[k];
         win.item.lifeCycleStatus.launch({ params: params });
+    }
+
+    function says(v, id) { // what a control says
+        var c = v.cc.controls.filter(function (o) { return o.id === id; })[0];
+        return c ? c.value : "";
     }
 
     function order(v) { // the controls' ids, in order

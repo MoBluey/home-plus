@@ -18,6 +18,8 @@ Item {
     property string problem: ""   // what went wrong, in the hint's place
     property int openings: 0      // an answer to an older opening is let be: it would add its cards to this one's
     readonly property int count: cards.count
+    readonly property string focusedText: problem || (failed ? view.tr("Couldn’t load recent apps")
+        : closeAll ? view.tr("Close All") : index < count ? cards.get(index).title : loading ? "" : view.tr("No apps running"))
 
     readonly property int cardW: 320
     readonly property int cardH: 180
@@ -29,12 +31,13 @@ Item {
     property real t: view.listKind === 5 ? 1 : 0 // (closing, it goes with the panel)
     Behavior on t { NumberAnimation { duration: strip.view.standard; easing.type: Easing.OutCubic } }
     visible: t > 0.01
-    opacity: t * view.fadeIn(view.shown)
+    opacity: t * view.panelOpacity
 
     ListModel { id: cards }
 
     function open() {
         var mine = ++openings;
+        empty.stop();
         cards.clear();
         index = 0;
         closeAll = failed = false;
@@ -42,7 +45,7 @@ Item {
         loading = true;
         view.listKind = 5;
         view.host.call("overlay", { event: "recents" }, function (a) {
-            if (mine !== openings) return;
+            if (mine !== openings || view.closing || view.listKind !== 5) return;
             loading = false;
             if (a.returnValue === false || !a.apps) {
                 failed = true;
@@ -58,26 +61,43 @@ Item {
     }
 
     function closeOne() {
-        var c = cards.get(index);
-        if (c.flying) return;
-        cards.setProperty(index, "flying", true);
-        view.host.call("close", { id: c.appId }, function (r) {
-            if (r.returnValue === false) problem = "Couldn’t close that app";
+        if (index < 0 || index >= cards.count) return;
+        var c = cards.get(index), mine = openings;
+        if (!c || c.flying) return;
+        var id = c.appId; // read first: with Reduce Motion its card goes there and then, and c is then the next one
+        takeAway(index);
+        view.host.call("close", { id: id }, function (r) {
+            if (mine === openings && r.returnValue === false) problem = view.tr("Couldn’t close that app");
         });
     }
 
     // Close All, once it's been asked (ControlCenterView.qml: sheetOk)
     function closeEverything() {
+        var mine = openings;
         view.host.call("close", { all: true }, function (r) {
-            if (r.returnValue === false) problem = "Couldn’t close that app";
+            if (mine === openings && r.returnValue === false) problem = view.tr("Couldn’t close that app");
         });
         closeAll = false;
-        for (var i = 0; i < cards.count; i++) cards.setProperty(i, "flying", true);
+        for (var i = cards.count - 1; i >= 0; i--) takeAway(i); // backwards: with Reduce Motion each goes at once
     }
 
-    // a card that flew off is gone, and the others close the gap
+    // Card i flies off, and is gone once it has. With Reduce Motion it's gone at once, and not through `flying`: a flight
+    // that takes no time ends while the list is still telling its cards about that change, and Qt would then read the
+    // card just removed, freed by then. Now and then that crashes what runs the panel (LG's compositor, on a TV).
+    function takeAway(i) {
+        if (view.still) gone(cards.get(i).appId);
+        else cards.setProperty(i, "flying", true);
+    }
+
+    // a card that has left is gone, and the others close the gap
     function gone(id) {
-        for (var i = 0; i < cards.count; i++) if (cards.get(i).appId === id) cards.remove(i);
+        for (var i = 0; i < cards.count; i++) {
+            if (cards.get(i).appId === id) {
+                cards.remove(i);
+                if (index > i) index--;
+                break;
+            }
+        }
         if (index >= cards.count) index = Math.max(0, cards.count - 1);
         if (!cards.count) empty.restart();
     }
@@ -97,23 +117,25 @@ Item {
             closeOne();
             return;
         }
-        view.tick();
+        view.tick(!closeAll); // a card is big: a deeper tick (Sounds.qml)
     }
 
     function ok() {
         if (!cards.count) return;
         if (closeAll) {
-            view.openSheet("Close All Apps?", "What’s playing closes too.",
-                           [{ label: "Close All", act: "closeAll", destructive: true }, { label: "Cancel", act: "cancel" }], 1);
+            view.openSheet(view.tr("Close All Apps?"), view.tr("What’s playing closes too."),
+                           [{ label: view.tr("Close All"), act: "closeAll", destructive: true }, { label: view.tr("Cancel"), act: "cancel" }], 1);
             return;
         }
+        if (index < 0 || index >= cards.count) return;
         var c = cards.get(index);
-        if (c.flying) return;
+        if (!c || c.flying) return;
         if (c.appId !== front) view.overlay({ event: "open", app: c.appId });
         view.close();
     }
 
     function back() {
+        empty.stop();
         view.listKind = 0;
     }
 
@@ -145,26 +167,27 @@ Item {
 
             SequentialAnimation {
                 id: away
-                NumberAnimation { target: card; property: "fly"; to: 1; duration: strip.view.still ? 0 : strip.view.slow; easing.type: Easing.InCubic }
+                NumberAnimation { target: card; property: "fly"; to: 1; duration: strip.view.slow; easing.type: Easing.InCubic }
                 ScriptAction { script: strip.gone(model.appId) }
             }
 
             x: strip.width / 2 + (index - strip.index) * strip.pitch - width / 2
-            y: strip.cardY + 40 * (1 - strip.t) - fly * 760
+            y: strip.cardY + (strip.view.still ? 0 : 40 * (1 - strip.t)) - fly * 760
             width: strip.cardW
             height: strip.cardH
             opacity: 1 - fly
 
+            FocusRing { visible: strip.view.strong && card.f; corner: strip.cardR }
             Text { // its name, above it
                 x: strip.cardW * (1 - card.size) / 2 + 4
                 y: strip.cardH * (1 - card.size) / 2 - 12 - height
                 width: strip.cardW * card.size - 8
                 text: model.title
                 color: "white"
-                opacity: 0.9 * (0.75 + 0.25 * card.s)
+                opacity: strip.view.contrast ? 1 : 0.9 * (0.75 + 0.25 * card.s)
                 font.family: strip.view.fontSemi
                 font.weight: Font.DemiBold
-                font.pixelSize: 24
+                font.pixelSize: 24 + 4 * strip.view.large
                 elide: Text.ElideRight
                 style: Text.Raised
                 styleColor: "#80000000"
@@ -205,7 +228,7 @@ Item {
                     color: "white"
                     font.family: strip.view.fontSemi
                     font.weight: Font.DemiBold
-                    font.pixelSize: 26
+                    font.pixelSize: 26 + 4 * strip.view.large
                     elide: Text.ElideRight
                 }
                 Rectangle { // not focused, it steps back as one: faded part by part, an icon's own square shows on its card
@@ -226,7 +249,7 @@ Item {
             MouseArea {
                 anchors.fill: parent
                 hoverEnabled: true
-                enabled: !strip.view.sheet && !strip.view.closing
+                enabled: strip.view.pointerEnabled && strip.view.listKind === 5 && !strip.view.sheet && !strip.view.closing
                 onPositionChanged: {
                     if (!strip.view.pointerMoved(parent, mouse.x, mouse.y)) return;
                     strip.closeAll = false;
@@ -240,13 +263,16 @@ Item {
     Text { // none to show, or what the keys do
         anchors.horizontalCenter: parent.horizontalCenter
         y: cards.count ? strip.cardY + strip.cardH + 16 : strip.cardY + (strip.cardH - height) / 2
-        visible: !strip.loading
-        text: strip.problem || (strip.failed ? "Couldn’t load recent apps" : cards.count ? "OK opens  ·  Up closes" : "No apps running")
+        width: Math.min(implicitWidth, 1300)
+        horizontalAlignment: Text.AlignHCenter
+        elide: Text.ElideRight
+        visible: !strip.loading && (!strip.view.cc.hideHints || !cards.count || !!strip.problem || strip.failed)
+        text: strip.problem || strip.view.tr(strip.failed ? "Couldn’t load recent apps" : cards.count ? "OK opens  ·  Up closes" : "No apps running")
         color: "white"
-        opacity: strip.view.textSecondary / 255
+        opacity: strip.view.contrast ? 1 : strip.view.textSecondary / 255
         font.family: strip.view.fontMedium
         font.weight: Font.Medium
-        font.pixelSize: strip.view.hintPx
+        font.pixelSize: strip.view.hintPx + 3 * strip.view.large
         style: Text.Raised
         styleColor: "#80000000"
     }
@@ -258,26 +284,24 @@ Item {
         y: parent.height - 60 - height
         width: 360
         height: strip.view.sheetBtn
+        FocusRing { visible: strip.view.strong && strip.closeAll; corner: parent.height / 2 }
         Rectangle { anchors.fill: parent; radius: height / 2; color: strip.view.white; visible: strip.closeAll }
-        Rectangle { // not focused: dark, so its label reads over anything bright
-            anchors.fill: parent
-            radius: height / 2
-            color: Qt.rgba(12 / 255, 12 / 255, 16 / 255, 95 / 255)
-            visible: !strip.closeAll
-            Rectangle { anchors.fill: parent; radius: height / 2; color: Qt.rgba(1, 1, 1, 18 / 255) }
-        }
+        Rectangle { anchors.fill: parent; radius: height / 2; color: strip.view.plate; visible: !strip.closeAll }
         Text {
             anchors.centerIn: parent
-            text: "Close All"
+            width: Math.min(implicitWidth, parent.width - 72)
+            horizontalAlignment: Text.AlignHCenter
+            elide: Text.ElideRight
+            text: strip.view.tr("Close All")
             color: strip.closeAll ? strip.view.redOnWhite : strip.view.red
             font.family: strip.view.fontMedium
             font.weight: Font.Medium
-            font.pixelSize: strip.view.sheetButtonPx
+            font.pixelSize: strip.view.sheetButtonPx + 3 * strip.view.large
         }
         MouseArea {
             anchors.fill: parent
             hoverEnabled: true
-            enabled: !strip.view.sheet && !strip.view.closing
+            enabled: strip.view.pointerEnabled && strip.view.listKind === 5 && !strip.view.sheet && !strip.view.closing
             onPositionChanged: if (strip.view.pointerMoved(parent, mouse.x, mouse.y)) strip.closeAll = true
             onClicked: { strip.closeAll = true; strip.view.ok(); }
         }

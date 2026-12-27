@@ -1,15 +1,15 @@
 // Builds the .ipk packages into dist/ without ares-cli or a system tar, so macOS and Linux
 // produce the same packages.
 // An .ipk is an `ar` archive of: debian-binary, control.tar.gz, data.tar.gz.
-//   node tools/build.mjs   -> dist/com.github.pbalazaar.homeplus_<version>_all.ipk: the native
-//                             launcher with its service and boot script (one package, as the
-//                             Homebrew Channel lists one). Run `make -C native webos` first.
+//   node tools/build.mjs   -> dist/com.github.pbalazaar.homeplus_<version>_all.ipk: the launcher
+//                             with its native service and boot script (one package, as the Homebrew
+//                             Channel lists one). Run `make -C native webos` and `make -C service webos` first.
 import crypto from 'node:crypto';
-import provenance from './update-provenance.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
 import zlib from 'node:zlib';
+import provenance from './update-provenance.js';
 
 const root = path.dirname(path.dirname(url.fileURLToPath(import.meta.url)));
 const dist = path.join(root, 'dist');
@@ -78,12 +78,12 @@ function tarGz(dir, executable = new Set()) {
   blocks.push(Buffer.alloc(1024)); // end-of-archive marker
   const size = blocks.reduce((a, b) => a + b.length, 0);
   blocks.push(Buffer.alloc((10240 - size % 10240) % 10240)); // pad to whole 10 KiB records, as tar does
-  return zlib.gzipSync(Buffer.concat(blocks));
+  return zlib.gzipSync(Buffer.concat(blocks), { level: 9 });
 }
 
 // stage(appDir) fills the data tree; services lists service ids for packageinfo; executable lists
 // the programs in it (paths in the data tree).
-function buildPackage({ appinfo, stage: fill, services = [], executable = [] }) {
+function buildPackage({ appinfo, stage: fill, finalise, services = [], executable = [] }) {
   const { id, version } = appinfo;
   const build = path.join(root, 'build', id);
   const data = path.join(build, 'data');
@@ -99,6 +99,7 @@ function buildPackage({ appinfo, stage: fill, services = [], executable = [] }) 
     app: id, id, loc_name: appinfo.title, package_format_version: 2,
     vendor: appinfo.vendor || 'unknown', version, ...(services.length ? { services } : {})
   }, null, 2));
+  if (finalise) finalise(appDir, data, pkgDir);
 
   fs.mkdirSync(ctrl, { recursive: true });
   fs.writeFileSync(path.join(ctrl, 'control'), [
@@ -121,24 +122,23 @@ function buildPackage({ appinfo, stage: fill, services = [], executable = [] }) 
 // ---- Home+: the launcher, its service and its boot script, in one package ----
 const appinfo = readJSON('native/appinfo.json');
 const svc = readJSON('service/services.json');
-const svcVersion = readJSON('service/package.json').version;
-if (svcVersion !== appinfo.version) throw new Error(`versions differ: native/appinfo.json ${appinfo.version}, service/package.json ${svcVersion}`);
-const bin = path.join(root, 'native/build/webos/homeplus');
-if (!fs.existsSync(bin)) throw new Error('native/build/webos/homeplus missing: run `make -C native webos` first');
-const svcDir = path.join(root, 'service');
-// never hidden files (.DS_Store), service/data (a local config, maybe with sign-ins) or tests
-const shipped = (src) => !path.basename(src).startsWith('.') &&
-  !['api-token', 'config.json', 'cache'].includes(path.basename(src)) &&
-  path.relative(svcDir, src).split(path.sep)[0] !== 'data' && !src.endsWith('.test.js');
+const built = (dir, name) => { // a program for the TV
+  const p = path.join(root, dir, 'build/webos', name);
+  if (!fs.existsSync(p)) throw new Error(`${dir}/build/webos/${name} missing: run \`make -C ${dir} webos\` first`);
+  return p;
+};
+const bin = built('native', 'homeplus'), svcBins = [svc.executable, 'homeplus-key'].map((f) => built('service', f));
+const shipped = (src) => !path.basename(src).startsWith('.'); // (never hidden files: .DS_Store)
 const updateInfo = provenance.validate(process.env.HOMEPLUS_UPDATE_INFO ?
   JSON.parse(fs.readFileSync(process.env.HOMEPLUS_UPDATE_INFO, 'utf8')) : provenance.capture(root));
-// The capability describes this payload, never an unchecked caller claim.
-updateInfo.updater = fs.existsSync(path.join(svcDir, 'updates.js'));
+if (updateInfo.upstream.version !== null && updateInfo.upstream.version !== appinfo.version) {
+  throw new Error(`update provenance version ${updateInfo.upstream.version} differs from appinfo ${appinfo.version}`);
+}
 const ipk = buildPackage({
   appinfo,
   services: [svc.id],
   executable: ['homeplus', ...fs.readdirSync(path.join(root, 'init.d')).map((f) => `init.d/${f}`)]
-    .map((f) => `usr/palm/applications/${appinfo.id}/${f}`),
+    .map((f) => `usr/palm/applications/${appinfo.id}/${f}`).concat(svcBins.map((f) => `usr/palm/services/${svc.id}/${path.basename(f)}`)),
   stage(appDir, data) {
     fs.copyFileSync(path.join(root, 'native/appinfo.json'), path.join(appDir, 'appinfo.json'));
     fs.copyFileSync(bin, path.join(appDir, 'homeplus'));
@@ -148,16 +148,28 @@ const ipk = buildPackage({
     // cJSON is compiled into the binary, so its notice ships with it (the font's is in assets/)
     fs.copyFileSync(path.join(root, 'LICENSE'), path.join(appDir, 'LICENSE'));
     fs.copyFileSync(path.join(root, 'native/third_party/LICENSE-cJSON'), path.join(appDir, 'LICENSE-cJSON'));
-    // stb and the vendored SDL/Khronos headers are compiled in as well
+    // stb and the vendored SDL/Khronos/libjpeg-turbo headers are compiled in as well
     fs.copyFileSync(path.join(root, 'THIRD_PARTY_NOTICES.md'), path.join(appDir, 'THIRD_PARTY_NOTICES.md'));
     fs.copyFileSync(path.join(root, 'native/third_party/SDL2/LICENSE-SDL2.txt'), path.join(appDir, 'LICENSE-SDL2.txt'));
+    fs.copyFileSync(path.join(root, 'native/third_party/libjpeg/README.ijg'), path.join(appDir, 'LICENSE-libjpeg'));
+    // ...and OpenSSL into the service
+    fs.copyFileSync(path.join(root, 'service/LICENSE-OpenSSL'), path.join(appDir, 'LICENSE-OpenSSL'));
     // the Control Center over other apps: QML that LG's compositor runs, and its glyphs
     fs.cpSync(path.join(root, 'native/qml'), path.join(appDir, 'qml'), { recursive: true, filter: shipped });
     // the boot script travels with the app, so it can be installed on the TV with cp
     fs.cpSync(path.join(root, 'init.d'), path.join(appDir, 'init.d'), { recursive: true, filter: shipped });
+    // the service: its program, the certificates it trusts, and what LG Input Hook runs for the remote's keys. Only these:
+    // the folder also has its source, and may have a local config, with sign-ins (service/data)
+    const svcDir = path.join(data, 'usr/palm/services', svc.id);
+    fs.mkdirSync(svcDir, { recursive: true });
+    for (const f of svcBins) fs.copyFileSync(f, path.join(svcDir, path.basename(f)));
+    for (const f of ['services.json', 'cacert.pem']) {
+      fs.copyFileSync(path.join(root, 'service', f), path.join(svcDir, f));
+    }
+  },
+  finalise(appDir, data, packageDir) {
     const serviceDir = path.join(data, 'usr/palm/services', svc.id);
-    fs.cpSync(svcDir, serviceDir, { recursive: true, filter: shipped });
-    updateInfo.fileHashes = provenance.inventory(appDir, serviceDir);
+    updateInfo.fileHashes = provenance.inventory(appDir, serviceDir, packageDir);
     fs.writeFileSync(path.join(appDir, 'update-info.json'), JSON.stringify(updateInfo, null, 2) + '\n');
   }
 });

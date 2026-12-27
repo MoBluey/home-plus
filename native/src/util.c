@@ -28,18 +28,113 @@ void log_remote(const char *fmt, ...)
 void toast(const char *text, int ms)
 {
     tex_free(&S.toast_tex);
-    S.toast_tex = text_render(S.f_medium, 26, text, 1300, &S.toast_w, &S.toast_h);
+    S.toast_tex = text_fit(S.f_medium, HINT_BIG, HINT_PX, text, 1300, &S.toast_w, &S.toast_h);
     S.toast_until = SDL_GetTicks() + ms;
     S.toast_t = S.toast_v = 0;
 }
 
-int toast_on(void) { return S.toast_tex && SDL_GetTicks() < S.toast_until; }
+int toast_on(void) { return S.toast_tex && (Sint32)(S.toast_until - SDL_GetTicks()) > 0; }
+
+/* snprintf for words a person reads: one too long for its buffer ends before the character it would have cut in two
+ * (a Cyrillic letter is two bytes, a Chinese character three), never inside it */
+int text_fmt(char *buf, size_t cap, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, cap, fmt, ap);
+    va_end(ap);
+    if (cap && n >= (int)cap) { /* cut: the last character kept, from its first byte, is it whole? */
+        size_t end = cap - 1, i = end;
+        while (i > 0 && ((unsigned char)buf[i - 1] & 0xC0) == 0x80) i--;
+        if (i > 0) {
+            unsigned char lead = (unsigned char)buf[i - 1];
+            size_t len = lead >= 0xF0 ? 4 : lead >= 0xE0 ? 3 : lead >= 0xC0 ? 2 : 1;
+            if (i - 1 + len > end) buf[i - 1] = 0;
+        }
+    }
+    return n;
+}
 
 /* appends src to dst (capacity cap), cut short when full */
 void append(char *dst, size_t cap, const char *src)
 {
     size_t n = strlen(dst);
-    if (n + 1 < cap) snprintf(dst + n, cap - n, "%s", src);
+    if (n + 1 < cap) text_fmt(dst + n, cap - n, "%s", src);
+}
+
+/* Copies at most max_chars UTF-8 characters of src into dst (capacity cap), collapsing
+ * line breaks and runs of spaces, breaking at the last whole word when cut short, and
+ * appending an ellipsis only when truncated. */
+void text_truncate_chars(const char *src, char *dst, size_t cap, int max_chars)
+{
+    if (!cap) return;
+    dst[0] = 0;
+    if (!src || max_chars <= 0) return;
+
+    size_t out = 0, last_space = 0;
+    int chars = 0, truncated = 0, at_word_end = 0, in_space = 1;
+    const unsigned char *p = (const unsigned char *)src;
+
+    while (*p) {
+        if (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+            p++;
+            if (!in_space) {
+                if (chars >= max_chars || out + 1 >= cap) {
+                    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+                    if (*p) {
+                        truncated = 1;
+                        at_word_end = 1;
+                    }
+                    break;
+                }
+                last_space = out;
+                dst[out++] = ' ';
+                chars++;
+                in_space = 1;
+            }
+            continue;
+        }
+        in_space = 0;
+        size_t clen = *p >= 0xF0 ? 4 : *p >= 0xE0 ? 3 : *p >= 0xC0 ? 2 : 1;
+        size_t avail = 0;
+        while (avail < clen && p[avail]) avail++;
+        if (chars >= max_chars || out + avail >= cap) {
+            truncated = 1;
+            break;
+        }
+        memcpy(dst + out, p, avail);
+        out += avail;
+        p += avail;
+        chars++;
+    }
+
+    while (out > 0 && dst[out - 1] == ' ') out--;
+    if (!truncated) {
+        dst[out] = 0;
+        return;
+    }
+
+    if (cap <= 4) {
+        dst[0] = 0;
+        return;
+    }
+    size_t max_body = cap - 4;
+    if (out > max_body) {
+        out = max_body;
+        while (out > 0 && ((unsigned char)dst[out] & 0xC0) == 0x80) out--;
+        at_word_end = 0;
+    }
+
+    int next_sep = at_word_end || !*p || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' ||
+                   *p == ',' || *p == '.' || *p == ';' || *p == ':' || *p == '!' || *p == '?';
+    if (!next_sep && last_space > 0 && last_space <= out && last_space >= out / 2)
+        out = last_space;
+
+    while (out > 0 && (dst[out - 1] == ' ' || dst[out - 1] == ',' || dst[out - 1] == ';' ||
+                       dst[out - 1] == ':' || dst[out - 1] == '-' || dst[out - 1] == '.'))
+        out--;
+
+    memcpy(dst + out, "\xE2\x80\xA6", 4);
 }
 
 void copy_id(char *dst, const char *src)
@@ -53,7 +148,10 @@ void copy_id(char *dst, const char *src)
 int parse_hex(const char *s, Uint8 out[3])
 {
     unsigned v;
-    if (!s || s[0] != '#' || strlen(s) != 7 || sscanf(s + 1, "%6x", &v) != 1) return 0;
+    if (!s || s[0] != '#' || strlen(s) != 7) return 0;
+    for (int i = 1; i <= 6; i++)
+        if (!isxdigit((unsigned char)s[i])) return 0;
+    if (sscanf(s + 1, "%6x", &v) != 1) return 0;
     out[0] = (v >> 16) & 255;
     out[1] = (v >> 8) & 255;
     out[2] = v & 255;
@@ -108,6 +206,7 @@ int media_source(const App *a)
     if (contains_ci(a->id, "stremio") || contains_ci(a->title, "stremio")) return SRC_STREMIO;
     if (contains_ci(a->id, "jellyfin") || contains_ci(a->title, "jellyfin")) return SRC_JELLYFIN;
     if (contains_ci(a->id, "plex") || contains_ci(a->title, "plex") || !strcmp(a->id, "cdp-30")) return SRC_PLEX;
+    if (contains_ci(a->id, "emby") || contains_ci(a->title, "emby")) return SRC_EMBY;
     return SRC_NONE;
 }
 
@@ -115,7 +214,7 @@ int media_source(const App *a)
  * so labels stop at the first " - " or ": " (tvOS shows short names too). */
 void short_title(const App *a, char *out, size_t cap)
 {
-    snprintf(out, cap, "%s", a->title);
+    text_fmt(out, cap, "%s", a->title);
     static const char *const cuts[] = { " - ", " \xE2\x80\x93 ", " \xE2\x80\x94 ", ": " };
     for (size_t i = 0; i < sizeof cuts / sizeof *cuts; i++) {
         char *c = strstr(out, cuts[i]);

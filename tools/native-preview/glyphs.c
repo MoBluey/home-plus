@@ -7,23 +7,26 @@
 
 #include "render.h"
 
-static unsigned char *grabbed; /* what gfx_icon hands the renderer */
+static unsigned char *grabbed; /* what gfx_icon hands the renderer, white */
 
-Tex *r_tex(const unsigned char *rgba, int w, int h)
+Tex *r_tex_alpha(const unsigned char *alpha, int w, int h)
 {
     static Tex t;
     free(grabbed);
     grabbed = malloc((size_t)w * h * 4);
-    if (grabbed) memcpy(grabbed, rgba, (size_t)w * h * 4);
+    for (int i = 0; grabbed && i < w * h; i++) memset(grabbed + i * 4, 255, 3), grabbed[i * 4 + 3] = alpha[i];
     return &t;
 }
+Tex *r_tex(const unsigned char *rgba, int w, int h) { (void)rgba, (void)w, (void)h; return NULL; }
+Tex *r_tex_share(Tex *t) { return t; }
+void r_tex_free(Tex **t) { *t = NULL; }
 
 #include "gfx.c"
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
-/* the service's names for them (control.js, settings.js), as cc.c's CC_ICONS */
+/* the service's names for them (control.c, settings.c), as cc.c's CC_ICONS */
 static const struct { const char *name; int icon; } GLYPHS[] = {
     { "power", ICON_POWER }, { "wifi", ICON_WIFI }, { "ethernet", ICON_ETHERNET }, { "screenOff", ICON_SCREEN_OFF },
     { "sound", ICON_SOUND }, { "timer", ICON_TIMER }, { "input", ICON_INPUT }, { "recents", ICON_RECENTS },
@@ -31,7 +34,8 @@ static const struct { const char *name; int icon; } GLYPHS[] = {
     { "soundMode", ICON_SOUND_MODE }, { "brightness", ICON_BRIGHTNESS }, { "energy", ICON_ENERGY }, { "game", ICON_GAME },
     { "hdr", ICON_HDR }, { "ambient", ICON_AMBIENT }, { "capture", ICON_CAPTURE }, { "controls", ICON_CONTROLS },
     { "plus", ICON_PLUS }, { "remote", ICON_REMOTE }, { "tiles", ICON_TILES }, { "person", ICON_PERSON }, { "tv", ICON_TV },
-    { "info", ICON_INFO },
+    { "info", ICON_INFO }, { "home", ICON_HOME }, { "sliders", ICON_SLIDERS }, { "text", ICON_TEXT }, { "focus", ICON_FOCUS },
+    { "still", ICON_STILL }, { "hand", ICON_HAND }, { "back", ICON_BACK },
 };
 
 int main(int argc, char **argv)

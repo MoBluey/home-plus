@@ -63,6 +63,53 @@ test('images: a picture within the limits comes through, and is kept for next ti
   await until(() => fs.existsSync(kept(pics[4])), 5000, 'the picture to be kept');
 });
 
+test('images: each has a key of its own, whatever the TV\'s OpenSSL settings ask for', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-images-openssl-'));
+  fs.writeFileSync(path.join(d, 'apps.txt'), 'stremio|Stremio');
+  /* a firmware's /etc/ssl/openssl.cnf that asks for FIPS's algorithms, which the service hasn't got (OPENSSL_CONF: its place) */
+  const conf = path.join(d, 'openssl.cnf');
+  fs.writeFileSync(conf, 'openssl_conf = init\n[init]\nalg_section = evp\n[evp]\ndefault_properties = fips=yes\n');
+  const s = await startService(d, { HOMEPLUS_PREVIEW_ART: art.base, OPENSSL_CONF: conf });
+  try {
+    const keys = (await s.call('GET', '/api/continue')).json.items.map((it) => it.background);
+    assert.deepEqual(keys, Object.values(pics), 'the keys they have without it');
+    assert.equal(new Set(keys).size, 5);
+  } finally {
+    await s.stop();
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('recommendation artwork: larger images load on demand and a failed upgrade keeps the thumbnail', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-recommendation-art-'));
+  fs.writeFileSync(path.join(d, 'apps.txt'), 'amazon|Prime Video');
+  const prime = '/images/S/pv-target-images/';
+  const server = await mockServer((req, url) => {
+    const p = url.pathname;
+    if (p === prime + 'first._FMjpg_._UR1920,1080_.jpg') return { body: 'large artwork', type: 'image/jpeg' };
+    if (p === prime + 'second._FMjpg_._UR480,270_.jpg') return { body: 'thumbnail', type: 'image/jpeg' };
+  });
+  let s;
+  try {
+    s = await startService(d, { HOMEPLUS_PREVIEW_RECOMMENDATIONS: 'artwork', HOMEPLUS_PREVIEW_HTTPS: server.base });
+    const { json } = await s.call('GET', '/api/featured?app=amazon');
+    assert.equal(server.hits.length, 0, 'fetch only artwork requested by the launcher');
+    assert.equal(json.kind, 'recommendations');
+    assert.ok(json.items.every((it) => /^\/img\/[a-f0-9]{16}$/.test(it.background) && !('backgroundFallback' in it)));
+    const [large, small] = await Promise.all(json.items.map((it) => get(it.background, s)));
+    assert.deepEqual([large.status, large.bytes], [200, 'large artwork'.length]);
+    assert.deepEqual([small.status, small.bytes], [200, 'thumbnail'.length]);
+    const kept = path.join(d, 'config', 'images', json.items[0].background.slice('/img/'.length));
+    await until(() => fs.existsSync(kept));
+    assert.equal(fs.readFileSync(kept, 'utf8'), 'large artwork');
+    assert.equal(fs.existsSync(path.join(d, 'config', 'images', json.items[1].background.slice('/img/'.length))), false);
+  } finally {
+    if (s) await s.stop();
+    await server.close();
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
 test('images: one over 8 MB isn\'t passed on whole, nor kept', async () => {
   const r = await get(pics[0]); /* its size comes out as it comes: cut short past 8 MB */
   assert.ok(r.status !== 200 || r.bytes < BIG, `${r.status}, ${r.bytes} bytes`);
@@ -75,7 +122,7 @@ test('images: one over 8 MB isn\'t passed on whole, nor kept', async () => {
 
 test('images: a server that never answers is given up on', async () => {
   const r = await get(pics[2]); /* HOMEPLUS_FETCH_TIMEOUT_MS: 500 ms here (15 s on the TV) */
-  assert.equal(r.status, 502);
+  assert.equal(r.status, 503, 'not now: the launcher asks again');
   assert.ok(r.ms < 2000, `it took ${r.ms} ms`);
 });
 
@@ -186,3 +233,26 @@ test('images: a picture from the TV itself is refused, not fetched', () => refus
 /* Linux connects 0.0.0.0, and so [::ffff:0.0.0.0], to the machine itself, where the test's server listens */
 test('images: also when its address is IPv4-mapped ([::ffff:0.0.0.0])', () =>
   refusedFromTheTV(`http://[::ffff:0.0.0.0]:${new URL(art.base).port}`));
+
+test('images: remoteImages map is bounded with LRU eviction while keeping active keys valid', async () => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-images-cap-'));
+  fs.writeFileSync(path.join(d, 'apps.txt'), 'stremio|Stremio');
+  const imgSrv = await mockServer((req, url) => ({ body: `pic:${url.pathname}`, type: 'image/jpeg' }));
+  const s = await startService(d, {
+    HOMEPLUS_PREVIEW_ART: imgSrv.base,
+    HOMEPLUS_REMOTE_IMAGES_MAX: '5'
+  });
+  try {
+    // /api/continue registers 5 items x 3-4 URLs (>5 total keys); each item's background points at imgSrv.base
+    const items = (await s.call('GET', '/api/continue')).json.items;
+    assert.ok(items.length >= 5, `expected >=5 items, got ${items.length}`);
+    const evicted = items[0].background;
+    const recent = items[items.length - 1].background;
+    assert.equal((await get(evicted, s)).status, 404, 'oldest item key evicted past cap');
+    assert.equal((await get(recent, s)).status, 200, 'most recent item background stays valid');
+  } finally {
+    await s.stop();
+    await imgSrv.close();
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 5 });
+  }
+});

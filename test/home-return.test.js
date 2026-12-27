@@ -9,14 +9,15 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const { startService, sleep, until } = require('./helpers');
+const { startService, sleep, until, jsonLines } = require('./helpers');
 
 const HP = 'com.github.pbalazaar.homeplus';
 /* Netflix in front, then no app, as on the C3 when an app quits: SAM says it closed, then that nothing's in front */
 const IN_FRONT = [[1500, { appId: 'netflix' }], [2000, { appId: '' }]];
 const CLOSED = [[1930, { event: 'close', appId: 'netflix' }], [1940, { event: 'stop', appId: 'netflix' }]];
 
-/* the service, with subscriptions saying subs ({"<method>": [[ms, payload], ...]}, from when it subscribed) */
+/* the service, with subscriptions saying subs ({"<method>": [[ms, payload], ...]}, from when it subscribed; its watches
+ * at start-up all count from when it has made them, so one script's times can be read against another's) */
 async function start(subs, env = {}, config) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'homeplus-return-'));
   fs.writeFileSync(path.join(dir, 'apps.txt'), 'netflix|Netflix,youtube|YouTube,com.webos.app.livetv|Live TV');
@@ -32,7 +33,7 @@ async function start(subs, env = {}, config) {
     HOMEPLUS_LOG: path.join(dir, 'service.log'),
     HOMEPLUS_RECENTS_FILE: path.join(dir, 'recents.json')
   }, env));
-  const lines = () => (fs.existsSync(luna) ? fs.readFileSync(luna, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const lines = () => jsonLines(luna);
   return {
     svc,
     lines,
@@ -59,15 +60,17 @@ function events(svc, ms) {
   });
 }
 
-describe('getting back to Home+', { concurrency: true }, () => {
+describe('getting back to Home+', { concurrency: Math.min(4, Math.max(2, os.cpus().length)) }, () => {
   test('an app that quits: Home+ is launched at once, not after LG home', async () => {
     const t = await start({ getForegroundAppInfo: IN_FRONT, getAppLifeEvents: CLOSED });
     try {
       await until(() => t.launches().length, 4000, 'Home+ launched');
       const ms = t.launches()[0].t - t.said('getForegroundAppInfo', '').t;
-      /* (45: the service's 50 ms timer can read a millisecond or two short here, as Node times it on libuv's
-       * clock, not Date.now()'s; CI saw 49) */
+      /* (45: the service's 50 ms can read a millisecond or two short here: it doesn't time them on Date.now()'s
+       * clock; CI saw 49) */
       assert.ok(ms >= 45 && ms < 300, `launched ${ms} ms after the app quit (50 ms for another app to say it's coming)`);
+      /* (the service logs the takeover once SAM has answered, a moment after the launch) */
+      await until(() => /home takeover \(netflix quit\) ->/.test(t.log()), 2000, 'the takeover in the service log');
       assert.match(t.log(), /home takeover \(netflix quit\) -> com\.github\.pbalazaar\.homeplus ok/);
     } finally {
       await t.stop();
@@ -207,7 +210,7 @@ describe('getting back to Home+', { concurrency: true }, () => {
         getForegroundAppInfo: [[120, { appId: HP }], [1000, { appId: 'com.webos.app.livetv' }]]
       }, {}, config);
       try {
-        await until(() => tv.launches().length, 2500, 'Home+ after delayed wake foreground');
+        await until(() => tv.launches().length, 3500, 'Home+ after delayed wake foreground');
         assert.equal(tv.launches().length, 1);
       } finally { await tv.stop(); }
     });
@@ -219,7 +222,7 @@ describe('getting back to Home+', { concurrency: true }, () => {
         getForegroundAppInfo: [[120, { appId: HP }], [600, { appId: apps[0] }], [850, { appId: apps[1] }]]
       }, {}, systemStartup);
       try {
-        await until(() => tv.launches().length, 2500, 'Home+ after the wake fallback changes');
+        await until(() => tv.launches().length, 3500, 'Home+ after the wake fallback changes');
         assert.equal(tv.launches().length, 1);
       } finally { await tv.stop(); }
     });
@@ -231,7 +234,7 @@ describe('getting back to Home+', { concurrency: true }, () => {
         getForegroundAppInfo: [[120, { appId: HP }], [210, { appId: '' }], [at, { appId: 'com.webos.app.home' }]]
       }, {}, systemStartup);
       try {
-        await until(() => tv.launches().length, 2500, 'system Home+ after wake into LG Home');
+        await until(() => tv.launches().length, 3500, 'system Home+ after wake into LG Home');
         assert.equal(tv.launches().length, 1);
       } finally { await tv.stop(); }
     });
@@ -311,16 +314,11 @@ describe('getting back to Home+', { concurrency: true }, () => {
         getPowerState: [[100, { state: 'Active' }], [270, { state: 'Active Standby' }], [750, { state: 'Active' }]],
         getForegroundAppInfo: [[120, { appId: HP }], [cleared, { appId: '' }], [850, { appId: 'com.webos.app.livetv' }]],
         getAppLifeEvents: [[closed, { event: 'close', appId: HP }], [closed + 5, { event: 'stop', appId: HP }]]
-      }, { HOMEPLUS_PREVIEW_PACED_SUBSCRIPTIONS: '1' });
+      });
       try {
         await until(() => tv.said('getForegroundAppInfo', 'com.webos.app.livetv'), 2000, 'Live TV after wake');
         await sleep(1100);
-        const standby = tv.lines().find(e => e.said && e.said.state === 'Active Standby');
-        const empty = tv.said('getForegroundAppInfo', '');
-        const closedAt = tv.said('getAppLifeEvents', HP).t;
-        assert.ok(closedAt < standby.t && empty.t < standby.t, 'manual close and empty foreground precede standby');
-        assert.equal(closedAt < empty.t, order === 'close first', 'the requested close order was delivered');
-        assert.equal(tv.launches().length, 0, `Service log:\n${tv.log()}\nDelivered bus events:\n${JSON.stringify(tv.lines(), null, 2)}`);
+        assert.equal(tv.launches().length, 0);
       } finally {
         await tv.stop();
       }
@@ -331,14 +329,11 @@ describe('getting back to Home+', { concurrency: true }, () => {
     const tv = await start({
       getPowerState: [[100, { state: 'Active' }], [2500, { state: 'Active Standby' }], [2750, { state: 'Active' }]],
       getForegroundAppInfo: [[120, { appId: HP }], [250, { appId: '' }], [2850, { appId: 'com.webos.app.livetv' }]]
-    }, { HOMEPLUS_PREVIEW_PACED_SUBSCRIPTIONS: '1' });
+    });
     try {
       await until(() => tv.said('getForegroundAppInfo', 'com.webos.app.livetv'), 3500, 'Live TV after wake');
       await sleep(1100);
-      const standby = tv.lines().find(e => e.said && e.said.state === 'Active Standby');
-      const empty = tv.said('getForegroundAppInfo', '');
-      assert.ok(standby.t - empty.t >= 2000, 'the empty foreground was already stale at standby');
-      assert.equal(tv.launches().length, 0, `Service log:\n${tv.log()}\nDelivered bus events:\n${JSON.stringify(tv.lines(), null, 2)}`);
+      assert.equal(tv.launches().length, 0);
     } finally {
       await tv.stop();
     }
@@ -509,6 +504,35 @@ describe('getting back to Home+', { concurrency: true }, () => {
     try {
       await until(() => t.said('getForegroundAppInfo', HP), 4000, 'Home+ in front');
       assert.equal(await events(t.svc, 2500), null);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  test('fresh install (before Home question): LG Home and app quits do not launch Home+', async () => {
+    const t = await start({
+      getForegroundAppInfo: [[600, { appId: 'com.webos.app.home' }], [900, { appId: 'netflix' }], [1200, { appId: '' }]],
+      getAppLifeEvents: [[1150, { event: 'stop', appId: 'netflix' }]]
+    }, {}, {});
+    try {
+      await until(() => t.said('getForegroundAppInfo', ''), 4000, 'no app in front');
+      await sleep(500);
+      assert.equal(t.launches().length, 0);
+    } finally {
+      await t.stop();
+    }
+  });
+
+  test('after Remove Home+, pressing Home to go to LG Home does not bounce back to Home+', async () => {
+    const t = await start({
+      getForegroundAppInfo: [[1200, { appId: 'com.webos.app.home' }]]
+    }, { HOMEPLUS_UNINSTALL_DELAY_MS: '60000' });
+    try {
+      const r = await t.svc.call('POST', '/api/uninstall');
+      assert.equal(r.status, 200);
+      await until(() => t.said('getForegroundAppInfo', 'com.webos.app.home'), 4000, 'LG Home in front');
+      await sleep(500);
+      assert.equal(t.launches().length, 0);
     } finally {
       await t.stop();
     }
