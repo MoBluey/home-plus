@@ -8,6 +8,7 @@
 #include "luna_bus.h"
 #include "service.h"
 #include "util.h"
+#include "update_worker.h"
 
 #include <errno.h>
 #include <signal.h>
@@ -61,6 +62,8 @@ int main(int argc, char **argv)
 {
     signal(SIGCHLD, SIG_DFL); /* (whoever starts it may have it ignored: how a command ended couldn't be known then) */
     if (argc > 1 && !strcmp(argv[1], "--default-home-guard")) return default_home_guard_main(argc, argv);
+
+    if (argc > 1 && !strcmp(argv[1], "--update-worker")) return update_worker_main(argc, argv);
 
     openssl_start();
     signal(SIGPIPE, SIG_IGN); /* (whoever hung up is found out by the write) */

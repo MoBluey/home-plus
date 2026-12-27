@@ -4,9 +4,11 @@
 // needs libraries every supported TV has.
 //   node tools/check-package.mjs [file.ipk]   (default: dist/<id>_<version>_all.ipk)
 import fs from 'node:fs';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import url from 'node:url';
 import zlib from 'node:zlib';
+import provenance from './update-provenance.js';
 
 const root = path.dirname(path.dirname(url.fileURLToPath(import.meta.url)));
 const readJSON = (p) => JSON.parse(fs.readFileSync(path.join(root, p), 'utf8'));
@@ -136,12 +138,41 @@ if (!problems.length) {
   wanted.push(...service);
   for (const f of wanted) check(file(f), `missing: ${f}`);
 
-  // nothing that mustn't ship: more in the service's folder than that (its source; a local config, which can hold
-  // sign-ins), the API token and the language in use (the service's to write), tests
+  // Nothing that mustn't ship: the package contains only the native service payload, never its source,
+  // a local config, runtime credentials, tests or Node files.
   for (const [p, e] of data) {
     const known = e.type !== '0' || !p.startsWith(`${SVC}/`) || service.includes(p);
-    check(known && !/(^|\/)(config\.json|api-token|language)$/.test(p) && !p.endsWith('.test.js'), `mustn't ship: ${p}`);
+    check(known && !/(^|\/)(config\.json|api-token|language)$/.test(p) && !p.endsWith('.test.js') &&
+      !p.endsWith('.js') && !p.endsWith('/package.json'), `mustn't ship: ${p}`);
   }
+
+  // Provenance hashes cover every byte that can be replaced by an update. Runtime-created
+  // credentials and the selected language are deliberately outside that inventory.
+  const info = json(`${APP}/update-info.json`);
+  try { provenance.validate(info); } catch (error) { check(false, error.message); }
+  check(info.source && info.source.commit && info.upstream && info.upstream.commit,
+    'update-info.json must identify the verified source and upstream commits');
+  check(info.upstream && info.upstream.version === version,
+    `update-info.json upstream version should be ${version}`);
+  if (info.customised) {
+    check(info.source.repository === provenance.FORK_REPOSITORY,
+      `customised packages must identify ${provenance.FORK_REPOSITORY}`);
+    check(info.updater === true, 'customised packages must include the native updater');
+  }
+  const expectedHashes = {};
+  for (const [p, entry] of data) {
+    if (entry.type !== '0' || p === `${APP}/update-info.json`) continue;
+    if (p === `${APP}/api-token` || p === `${APP}/language` || p === `${APP}/.config/pulse/cookie`) continue;
+    let key;
+    if (p.startsWith(APP + '/')) key = 'application/' + p.slice(APP.length + 1);
+    if (p.startsWith(SVC + '/')) key = 'service/' + p.slice(SVC.length + 1);
+    if (p.startsWith(PKG + '/')) key = 'package/' + p.slice(PKG.length + 1);
+    if (key) expectedHashes[key] = crypto.createHash('sha256').update(entry.data).digest('hex');
+  }
+  const hashes = info.fileHashes || {};
+  check(Object.keys(expectedHashes).length === Object.keys(hashes).length &&
+    Object.keys(expectedHashes).every(key => hashes[key] === expectedHashes[key]),
+    'update-info.json fileHashes do not exactly match the shipped application/service/package payload');
 
   // modes: programs 0755, nothing writable by anyone but root (the service runs as root)
   for (const [p, e] of data) check(!(e.mode & 0o022), `${p} is writable by others (mode ${e.mode.toString(8)})`);

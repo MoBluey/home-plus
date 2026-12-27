@@ -1,5 +1,4 @@
-/* Home+ release notices. The service checks releases; this file only shows state, and opens the
- * Homebrew Channel, where a release is installed. */
+/* Home+ release notices. Only an explicit selection can start a custom update. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,6 +7,7 @@
 typedef struct {
     char version[48], current[48], phase[24];
     char title[160], summary[400], message[400];
+    char confirmation[65];
     int prompt, automatic;
 } UpdateState;
 
@@ -15,10 +15,10 @@ typedef struct {
 
 static UpdateState U;
 /* kept: the release this run shows no more notices for (kept, or the Homebrew Channel opened for it) */
-static char shown_version[48], kept[48];
+static char shown_version[48], shown_confirmation[65], kept[48];
 static int pending, getting, generation, valid, update_view_dirty, about_view_dirty;
 static int news; /* updates_changed() since the state was last asked for */
-static int busy(void) { return !strcmp(U.phase, "checking"); }
+static int busy(void) { return !strcmp(U.phase, "checking") || !strcmp(U.phase, "installing"); }
 
 static void text(char *out, size_t size, cJSON *object, const char *key)
 {
@@ -43,8 +43,10 @@ static void page(void)
     sheet_body(body);
     snprintf(shown_version, sizeof shown_version, "%s", U.version);
     int ready = !busy() && valid && !strcmp(U.phase, "ready") && shown_version[0];
-    if (ready) sheet_add(T("Open Homebrew Channel"), ACT_UPDATE_OPEN, 0, 0);
+    snprintf(shown_confirmation, sizeof shown_confirmation, "%s", U.confirmation);
     sheet_add(ready ? T("Keep Current Version") : T("Close"), ACT_UPDATE_KEEP, 0, 0);
+    if (ready && shown_confirmation[0]) sheet_add(T("Update Custom Build"), ACT_UPDATE_INSTALL, 0, 0);
+    if (ready) sheet_add(T("Open Homebrew Channel"), ACT_UPDATE_OPEN, 0, 0);
     if (!pending && !busy()) sheet_add(T("Check Again"), ACT_UPDATE_CHECK, 0, 0);
     /* A held OK that opened this sheet must never activate its first choice. */
     S.ok_long = 1;
@@ -112,6 +114,17 @@ void updates_action(Action act, int arg)
     (void)arg;
     if (act == ACT_UPDATE_KEEP) { updates_keep(); return; }
     if (act == ACT_UPDATE_CHECK) { updates_open(1); return; }
+    if (act == ACT_UPDATE_INSTALL) {
+        if (!valid || pending || S.offscreen || S.away || strcmp(U.phase, "ready") ||
+            !shown_confirmation[0] || strcmp(shown_version, U.version) ||
+            strcmp(shown_confirmation, U.confirmation)) return;
+        cJSON *install = cJSON_CreateObject();
+        cJSON_AddStringToObject(install, "action", "installPreserved");
+        cJSON_AddStringToObject(install, "version", shown_version);
+        cJSON_AddStringToObject(install, "confirmation", shown_confirmation);
+        post(install);
+        return;
+    }
     if (act != ACT_UPDATE_AUTO || pending) return;
     cJSON *object = cJSON_CreateObject();
     cJSON_AddStringToObject(object, "action", "automatic");
@@ -132,6 +145,8 @@ void updates_result(Result *result)
         memset(&U, 0, sizeof U);
 #define FIELD(member, key) text(U.member, sizeof U.member, object, key)
         FIELD(version, "upstreamVersion"); FIELD(current, "currentVersion"); FIELD(phase, "phase");
+        if (cJSON_IsTrue(cJSON_GetObjectItem(object, "canInstallPreserved")))
+            FIELD(confirmation, "confirmation");
         FIELD(title, "title"); FIELD(summary, "summary"); FIELD(message, "message");
 #undef FIELD
         U.prompt = cJSON_IsTrue(cJSON_GetObjectItem(object, "prompt"));

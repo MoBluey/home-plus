@@ -473,6 +473,17 @@ const tvAnswer = (uri, params) => {
 
   // Real recommendation cards through the service, including Details Off -> On.
   if (process.env.HOMEPLUS_PREVIEW_RECOMMENDATIONS) {
+    if (process.env.HOMEPLUS_PREVIEW_RECOMMENDATIONS === 'provider') {
+      if (uri.endsWith('/getAllContents')) return { returnValue: true, allContents: [{
+        launchPointId: 'amazon_default', contents: [{
+          type: 'content', titleText: 'Northern Lights', catalog: { release_year: 2025 },
+          image: { url: 'https://example.org/title.jpg', width: 1920, height: 1080 },
+          onClick: { targetAppId: 'amazon', contentId: 'detail?gti=amzn1.dv.gti.12345678-abcd-abcd-abcd-123456789abc' }
+        }]
+      }] };
+      if (uri.endsWith('/getAppInfo') && params.id === 'amazon')
+        return { returnValue: true, appInfo: { deeplinkingParams: '{"contentTarget":"$CONTENTID"}' } };
+    }
     if (RECOMMENDATION_ART && uri.endsWith('/getAllContents')) {
       const cdn = 'https://images-eu.ssl-images-amazon.com/images/S/pv-target-images/';
       return { returnValue: true, allContents: [{
@@ -974,7 +985,7 @@ Promise.all(readyPromises).then(() => {
   const mode = process.env.HOMEPLUS_PREVIEW_UPDATES || '';
   const childEnv = Object.assign({}, process.env, mountEnv, {
     HOMEPLUS_LUNA_MOCK: `127.0.0.1:${lunaPort}`,
-    HOMEPLUS_SERVICE_DIR: path.resolve(serviceDir),
+    HOMEPLUS_SERVICE_DIR: process.env.HOMEPLUS_SERVICE_DIR || path.resolve(serviceDir),
     HOMEPLUS_MOCK_UID: process.env.HOMEPLUS_PREVIEW_UNROOTED ? '1000' : '0',
     HOMEPLUS_UPDATES_URL: `${previewBase}/updates/latest.json`,
     HOMEPLUS_UPDATES_STARTUP_MS: mode ? String(Number(process.env.HOMEPLUS_PREVIEW_UPDATE_STARTUP || 600000)) : '86400000'

@@ -110,6 +110,7 @@ const char *home_key_token(Home *h);
 const char *home_last_foreground(const Home *h); /* the app in front, "" for none: good until another is */
 int home_on_screen(const Home *h);               /* Home+ is what the TV shows: in front, and the TV isn't in standby */
 int home_is_uninstalling(const Home *h);
+int home_setup_busy(const Home *h);
 void home_clear_wake(Home *h); /* the owner has done something: the TV isn't just waking any more */
 HomeKeyState home_key_state(Home *h, const char *key);
 HomeKeyState home_settings_key_state(Home *h);

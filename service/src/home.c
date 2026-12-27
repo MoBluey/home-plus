@@ -1095,6 +1095,12 @@ int home_is_uninstalling(const Home *h)
     return h && h->uninstalling;
 }
 
+int home_setup_busy(const Home *h)
+{
+    return !h || h->closing || h->changing_home || h->uninstalling || h->trial.mode ||
+           h->applying || default_home_is_busy(h->default_home);
+}
+
 int home_on_screen(const Home *h)
 {
     return h && h->tv_on && !strcmp(text(h->last_foreground), HOME_NATIVE_ID);

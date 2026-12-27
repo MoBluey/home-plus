@@ -8,6 +8,7 @@
 #include "artwork_fallback.h"
 #include "cJSON.h"
 #include "loop.h"
+#include "provider_details.h"
 #include "tmdb.h"
 
 typedef struct Recommendations Recommendations;
@@ -28,8 +29,11 @@ typedef void (*RecArtworkCancelFn)(ArtworkFallbackReqId req_id, void *hook_ctx);
 
 typedef struct {
     Loop *loop;
+    WorkPool *work;
     Tmdb *tmdb;
     ArtworkFallback *artwork_fallback;
+    TmdbTvRegionFn region;
+    void *region_ctx;
 
     /* Optional test hooks overriding tmdb / artwork_fallback when non-NULL. */
     RecTmdbLookupFn tmdb_lookup;

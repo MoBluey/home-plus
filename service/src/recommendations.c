@@ -509,8 +509,12 @@ typedef struct FeaturedReq FeaturedReq;
 
 struct Recommendations {
     Loop *loop;
+    WorkPool *work;
     Tmdb *tmdb;
     ArtworkFallback *artwork_fallback;
+    ProviderDetails *provider_details;
+    TmdbTvRegionFn region;
+    void *region_ctx;
 
     RecTmdbLookupFn tmdb_lookup;
     RecTmdbCancelFn tmdb_cancel;
@@ -811,6 +815,11 @@ struct CardJob {
     char *picture;
     char *larger;
     int small_img;
+
+    int provider_done;
+    ProviderDetailsReqId provider_req;
+    LoopTimerId provider_timer;
+    int tmdb_timed_out;
 };
 
 struct FeaturedReq {
@@ -855,6 +864,14 @@ static void cancel_card_timers_and_reqs(Recommendations *rec, CardJob *cj)
         if (rec->tmdb_cancel) rec->tmdb_cancel(cj->tmdb_req, rec->hook_ctx);
         else if (rec->tmdb) tmdb_cancel(rec->tmdb, cj->tmdb_req);
         cj->tmdb_req = 0;
+    }
+    if (cj->provider_timer) {
+        loop_timer_cancel(rec->loop, cj->provider_timer);
+        cj->provider_timer = 0;
+    }
+    if (cj->provider_req) {
+        if (rec->provider_details) provider_details_cancel(rec->provider_details, cj->provider_req);
+        cj->provider_req = 0;
     }
     if (cj->af_timer) {
         loop_timer_cancel(rec->loop, cj->af_timer);
@@ -1009,7 +1026,7 @@ static void on_card_af_timeout(Loop *loop, void *ctx)
     on_card_af_done("", cj);
 }
 
-static void after_card_tmdb(CardJob *cj)
+static void after_card_details(CardJob *cj)
 {
     FeaturedReq *fr = cj->parent;
     Recommendations *rec = fr->rec;
@@ -1050,6 +1067,56 @@ static void after_card_tmdb(CardJob *cj)
     finalize_card(cj);
 }
 
+static void on_card_provider_done(cJSON *info, void *ctx)
+{
+    CardJob *cj = ctx;
+    if (cj->provider_done) {
+        cJSON_Delete(info);
+        return;
+    }
+    cj->provider_done = 1;
+    cj->provider_req = 0;
+    if (cj->provider_timer) {
+        loop_timer_cancel(cj->parent->rec->loop, cj->provider_timer);
+        cj->provider_timer = 0;
+    }
+    if (info && !cj->tmdb_info) cj->tmdb_info = info;
+    else cJSON_Delete(info);
+    after_card_details(cj);
+}
+
+static void on_card_provider_timeout(Loop *loop, void *ctx)
+{
+    (void)loop;
+    CardJob *cj = ctx;
+    cj->provider_timer = 0;
+    if (cj->provider_done) return;
+    if (cj->provider_req) {
+        provider_details_cancel(cj->parent->rec->provider_details, cj->provider_req);
+        cj->provider_req = 0;
+    }
+    on_card_provider_done(NULL, cj);
+}
+
+static void start_card_provider(CardJob *cj)
+{
+    FeaturedReq *fr = cj->parent;
+    Recommendations *rec = fr->rec;
+    if (!rec->provider_details) {
+        cj->provider_done = 1;
+        after_card_details(cj);
+        return;
+    }
+    cj->provider_timer = loop_timer_add(rec->loop, REC_DETAIL_WAIT_MS, 0, on_card_provider_timeout, cj);
+    fr->starting++; /* an inline cache answer mustn't free fr during the call */
+    ProviderDetailsReqId id = provider_details_find(rec->provider_details, fr->app_id, cj->card,
+                                                    fr->app_title, on_card_provider_done, cj);
+    /* A non-zero request id means no callback ran inline.  Avoid touching cj
+     * after an inline callback, which may have completed the card. */
+    if (id) cj->provider_req = id;
+    if (--fr->starting == 0 && fr->done_count == fr->njobs) featured_req_complete(fr);
+}
+
 static void on_card_tmdb_done(cJSON *info, void *ctx)
 {
     CardJob *cj = ctx;
@@ -1064,7 +1131,11 @@ static void on_card_tmdb_done(cJSON *info, void *ctx)
         cj->tmdb_timer = 0;
     }
     cj->tmdb_info = info;
-    after_card_tmdb(cj);
+    if (!info && !cj->tmdb_timed_out && cj->parent->details_enabled && cj->parent->rec->provider_details) {
+        start_card_provider(cj);
+        return;
+    }
+    after_card_details(cj);
 }
 
 static void on_card_tmdb_timeout(Loop *loop, void *ctx)
@@ -1079,6 +1150,7 @@ static void on_card_tmdb_timeout(Loop *loop, void *ctx)
         else if (rec->tmdb) tmdb_cancel(rec->tmdb, cj->tmdb_req);
         cj->tmdb_req = 0;
     }
+    cj->tmdb_timed_out = 1;
     on_card_tmdb_done(NULL, cj);
 }
 
@@ -1192,7 +1264,8 @@ static void on_featured_can_open(int ok, void *ctx)
             if (!cj->tmdb_done) cj->tmdb_req = rid;
         } else {
             cj->tmdb_done = 1;
-            after_card_tmdb(cj);
+            if (fr->details_enabled) start_card_provider(cj);
+            else after_card_details(cj);
         }
     }
     if (--fr->starting == 0 && fr->done_count == fr->njobs) {
@@ -1407,13 +1480,24 @@ Recommendations *recommendations_new(const RecommendationsOpts *opts)
     Recommendations *rec = calloc(1, sizeof *rec);
     if (!rec) return NULL;
     rec->loop = opts->loop;
+    rec->work = opts->work;
     rec->tmdb = opts->tmdb;
     rec->artwork_fallback = opts->artwork_fallback;
+    rec->region = opts->region;
+    rec->region_ctx = opts->region_ctx;
     rec->tmdb_lookup = opts->tmdb_lookup;
     rec->tmdb_cancel = opts->tmdb_cancel;
     rec->artwork_lookup = opts->artwork_lookup;
     rec->artwork_cancel = opts->artwork_cancel;
     rec->hook_ctx = opts->hook_ctx;
+    if (opts->work) {
+        rec->provider_details = provider_details_new(&(ProviderDetailsOpts){
+            .loop = opts->loop, .work = opts->work, .tmdb = opts->tmdb,
+            .region = opts->region, .region_ctx = opts->region_ctx,
+            .tmdb_lookup = opts->tmdb_lookup, .tmdb_cancel = opts->tmdb_cancel,
+            .tmdb_hook_ctx = opts->hook_ctx,
+        });
+    }
     return rec;
 }
 
@@ -1440,5 +1524,6 @@ void recommendations_free(Recommendations *rec)
         e = next;
     }
     if (rec->cached_rows_all) cJSON_Delete(rec->cached_rows_all);
+    provider_details_free(rec->provider_details);
     free(rec);
 }

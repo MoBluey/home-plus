@@ -1,5 +1,7 @@
 /* Home+ native service: Homebrew Channel release checks & update notices. */
 #include "updates.h"
+#include "fork_update.h"
+#include "update_worker.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -169,6 +171,8 @@ struct Updates {
     int has_summary;
     const char *message_en;
     LangProblem *failed; /* kept for dynamic re-translation in updates_state_json() */
+    ForkUpdate fork;
+    char confirmation[65];
     int has_candidate;
     char candidate_version[64];
     int checking;
@@ -269,6 +273,31 @@ static void show_candidate(Updates *u, const char *ver)
     u->title_en = tn("Home+ Update Available");
     u->has_summary = 1;
     u->message_en = tn("To update, choose Home+ there and press Update.");
+    if (!u->opts.app_dir) return;
+    switch (u->fork.status) {
+    case FORK_READY:
+        if (!random_hex(u->confirmation, 32)) {
+            u->message_en = tn("Update Custom Build keeps your changes. The official build replaces them.");
+            break;
+        }
+        u->confirmation[0] = 0;
+        /* fall through */
+    case FORK_UNAVAILABLE:
+        u->message_en = tn("No verified custom update yet. The official build replaces your changes.");
+        break;
+    case FORK_UNKNOWN:
+        u->message_en = tn("Installed files could not be verified. The official build replaces your changes.");
+        break;
+    case FORK_CONFLICT:
+        u->message_en = tn("Custom changes conflict with this release. The official build replaces them.");
+        break;
+    case FORK_FAILED:
+        u->message_en = tn("The custom build failed its checks. The official build replaces your changes.");
+        break;
+    case FORK_UNCHECKED:
+        u->message_en = tn("Check again for a custom build. The official build replaces your changes.");
+        break;
+    }
 }
 
 static int normalise_release(const char *id, const char *ver, LangProblem **out_err)
@@ -306,6 +335,15 @@ static void on_fetch_complete(int ok, const char *id, const char *version,
     }
     u->work_id = 0;
 
+    if (ok && !strcmp(u->phase, "installing")) {
+        problem_free(err);
+        u->checking = u->has_candidate = u->has_summary = 0;
+        snprintf(u->phase, sizeof u->phase, "idle");
+        u->title_en = tn("Home+ Update Status");
+        u->message_en = tn("Custom update started. Home+ may restart.");
+        if (u->opts.on_checked) u->opts.on_checked(u->opts.ctx);
+        return;
+    }
     LangProblem *norm_err = NULL;
     if (ok && normalise_release(id, version, &norm_err) != 0) {
         ok = 0;
@@ -379,6 +417,9 @@ static void on_fetch_complete(int ok, const char *id, const char *version,
 
 typedef struct {
     FetchToken *tok;
+    ForkUpdate confirmed, fresh;
+    char app[1024], service[1024], current[64];
+    int installing;
     int ok;
     char id[128];
     char version[64];
@@ -390,6 +431,18 @@ static void default_fetch_worker(WorkTask *task, void *ctx)
     DefaultFetchJob *j = ctx;
     j->ok = updates_fetch_release_sync(NULL, task, j->id, sizeof j->id,
                                        j->version, sizeof j->version, &j->err) == 0;
+    int cmp;
+    if (!j->ok) return;
+    if (j->app[0] && !updates_compare_versions(j->version, j->current, &cmp) && cmp > 0)
+        fork_check(task, j->app, j->service, j->current, j->version, &j->fresh);
+    if (j->installing) {
+        char *why = NULL;
+        if (fork_install(task, &j->confirmed, &j->fresh, j->app, j->service, j->current, &why)) {
+            j->ok = 0;
+            j->err = problem_raw(why ? why : tn("Custom update could not be verified or started. Check again."));
+        }
+        free(why);
+    }
 }
 
 static void default_fetch_done(Loop *loop, void *ctx, int cancelled)
@@ -414,21 +467,25 @@ static void default_fetch_done(Loop *loop, void *ctx, int cancelled)
         free(j);
         return;
     }
+    if (j->tok->u && !j->installing) j->tok->u->fork = j->fresh;
     on_fetch_complete(j->ok, j->id, j->version, j->err, j->tok);
     free(j);
 }
 
-static void start_check(Updates *u)
+static void start_check(Updates *u, int installing)
 {
-    if (u->checking || u->closed) return;
+    if (u->checking || u->closed || (u->opts.app_dir && update_worker_busy())) return;
+    u->confirmation[0] = 0;
     u->checking = 1;
     problem_free(u->failed);
     u->failed = NULL;
-    snprintf(u->phase, sizeof u->phase, "checking");
-    u->message_en = tn("Checking releases");
+    snprintf(u->phase, sizeof u->phase, "%s", installing ? "installing" : "checking");
+    u->message_en = installing ? tn("Verifying the custom update...") : tn("Checking releases");
 
     FetchToken *tok = calloc(1, sizeof *tok);
     if (!tok) {
+        snprintf(u->phase, sizeof u->phase, "error");
+        u->message_en = tn("Update worker unavailable");
         u->checking = 0;
         return;
     }
@@ -451,6 +508,14 @@ static void start_check(Updates *u)
         return;
     }
     job->tok = tok;
+    job->installing = installing;
+    if (installing) job->confirmed = u->fork;
+    if (u->opts.app_dir && u->opts.service_dir) {
+        snprintf(job->app, sizeof job->app, "%s", u->opts.app_dir);
+        snprintf(job->service, sizeof job->service, "%s", u->opts.service_dir);
+        snprintf(job->current, sizeof job->current, "%s", u->current_version);
+    }
+    memset(&u->fork, 0, sizeof u->fork);
     u->work_id = work_submit(u->opts.work, default_fetch_worker, default_fetch_done, job);
     if (u->work_id == 0) {
         free(job);
@@ -468,7 +533,7 @@ static void on_schedule_tick(Loop *loop, void *ctx)
     cJSON *cfg = do_read_config(u);
     int run = cfg && prefs_automatic(cfg) && do_now_ms(u) >= prefs_next_check(cfg);
     cJSON_Delete(cfg);
-    if (run) start_check(u);
+    if (run) start_check(u, 0);
 
     if (!u->closed) {
         u->timer = loop_timer_add(u->opts.loop, UPDATES_RETRY_MS, 0, on_schedule_tick, u);
@@ -518,6 +583,11 @@ void updates_start(Updates *u)
     u->timer = loop_timer_add(u->opts.loop, delay, 0, on_schedule_tick, u);
 }
 
+int updates_installing(const Updates *u)
+{
+    return u && (!strcmp(u->phase, "installing") || update_worker_busy());
+}
+
 void updates_close(Updates *u)
 {
     if (!u) return;
@@ -558,7 +628,11 @@ cJSON *updates_state_json(Updates *u)
     cJSON_Delete(cfg);
 
     int cmp = 0;
-    int prompt = u->has_candidate && !u->checking && automatic &&
+    cJSON *worker = u->opts.app_dir ? update_worker_status() : NULL;
+    int running = cJSON_IsTrue(js_get(worker, "active"));
+    int outcome = !strcmp(u->phase, "idle") && js_str(worker, "message")[0] && !u->message_en[0];
+    int ready = !running && !u->checking && u->has_candidate && u->confirmation[0];
+    int prompt = !running && u->has_candidate && !u->checking && automatic &&
                  (!ignored_ver[0] ||
                   (updates_compare_versions(u->candidate_version, ignored_ver, &cmp) == 0 && cmp > 0));
 
@@ -582,14 +656,18 @@ cJSON *updates_state_json(Updates *u)
         cJSON_AddBoolToObject(o, "returnValue", 1);
         cJSON_AddStringToObject(o, "currentVersion", u->current_version);
         cJSON_AddStringToObject(o, "upstreamVersion", u->upstream_version);
-        cJSON_AddStringToObject(o, "phase", u->phase);
+        cJSON_AddStringToObject(o, "phase", running ? "installing" : u->phase);
+        cJSON_AddBoolToObject(o, "canInstallPreserved", ready);
+        if (ready) cJSON_AddStringToObject(o, "confirmation", u->confirmation);
         cJSON_AddBoolToObject(o, "automatic", automatic);
         cJSON_AddBoolToObject(o, "prompt", prompt);
         cJSON_AddStringToObject(o, "ignoredVersion", ignored_ver);
         cJSON_AddStringToObject(o, "title", title ? title : "");
         cJSON_AddStringToObject(o, "summary", summary ? summary : "");
-        cJSON_AddStringToObject(o, "message", msg_plain);
+        cJSON_AddStringToObject(o, "message", running || outcome ? js_str(worker, "message") : msg_plain);
+        if (worker) { cJSON_AddItemToObject(o, "installer", worker); worker = NULL; }
     }
+    cJSON_Delete(worker);
     free(summary);
     return o;
 }
@@ -647,13 +725,24 @@ cJSON *updates_act(Updates *u, const cJSON *body, LangProblem **out_err)
     }
 
     if (strcmp(act->valuestring, "check") == 0) {
-        start_check(u);
+        start_check(u, 0);
+        return updates_state_json(u);
+    }
+
+    if (!strcmp(act->valuestring, "installPreserved")) {
+        if (!u->has_candidate || u->checking || u->closed || !u->confirmation[0] ||
+            u->fork.status != FORK_READY || strcmp(js_str(body, "confirmation"), u->confirmation) ||
+            strcmp(js_str(body, "version"), u->candidate_version) || update_worker_busy()) {
+            if (out_err) *out_err = problem_raw(tn("The current release has changed"));
+            return NULL;
+        }
+        start_check(u, 1);
         return updates_state_json(u);
     }
 
     if (strcmp(act->valuestring, "keep") == 0) {
         const cJSON *ver = cJSON_GetObjectItemCaseSensitive(body, "version");
-        if (!u->has_candidate || !cJSON_IsString(ver) ||
+        if (u->checking || !u->has_candidate || !cJSON_IsString(ver) ||
             strcmp(ver->valuestring, u->candidate_version) != 0) {
             if (out_err) *out_err = problem_raw(tn("The current release has changed"));
             return NULL;
@@ -664,6 +753,7 @@ cJSON *updates_act(Updates *u, const cJSON *body, LangProblem **out_err)
         cJSON_Delete(cfg);
 
         int cmp = 0;
+        u->confirmation[0] = 0;
         if (!cur_ignored[0] ||
             (updates_compare_versions(ver->valuestring, cur_ignored, &cmp) == 0 && cmp > 0)) {
             cJSON *patch = cJSON_CreateObject();

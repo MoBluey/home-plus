@@ -1,0 +1,232 @@
+# Fork update candidates are checked and uploaded as artifacts. Scheduled runs and explicit
+# non-dry-run manual runs publish only after all checks pass.
+name: Fork upstream updates
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build/check only, without publishing a result
+        type: boolean
+        default: true
+      version:
+        description: Stable upstream version, or empty for latest
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-updates
+  cancel-in-progress: false
+
+env:
+  SDK_RELEASE: 2026.08-webos
+  SDK_FILE: arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz
+  WEBOS_SDK: /home/runner/toolchain/arm-webos-linux-gnueabi_sdk-buildroot
+  VERIFY_REV: 2d5a7b6881850d825aa7fdc6c0b5e53c91dc40d3
+  VERIFY_DIR: /home/runner/webosbrew-verify
+  VERIFY_FW: '>=4.0'
+
+jobs:
+  prepare:
+    if: github.repository == 'MoBluey/home-plus' && github.repository != 'pbalazaar/home-plus'
+    runs-on: ubuntu-24.04
+    outputs:
+      candidate: ${{ steps.prepare.outputs.candidate }}
+      version: ${{ steps.prepare.outputs.version }}
+      source: ${{ steps.prepare.outputs.source }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Resolve upstream release and prepare isolated candidate
+        id: prepare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST_VERSION: ${{ inputs.version }}
+        run: |
+          if [ -n "$REQUEST_VERSION" ]; then
+            [[ "$REQUEST_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            gh api "repos/pbalazaar/home-plus/releases/tags/v$REQUEST_VERSION" > "$RUNNER_TEMP/release.json"
+          else
+            gh api repos/pbalazaar/home-plus/releases/latest > "$RUNNER_TEMP/release.json"
+          fi
+          VERSION=$(node -e 'const r=require(process.argv[1]); if(r.draft||r.prerelease||!/^v[0-9]+\.[0-9]+\.[0-9]+$/.test(r.tag_name)) process.exit(1); console.log(r.tag_name.slice(1));' "$RUNNER_TEMP/release.json")
+          git fetch --no-tags https://github.com/pbalazaar/home-plus.git "refs/tags/v$VERSION:refs/tags/v$VERSION"
+          SOURCE=$(git rev-parse HEAD)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "source=$SOURCE" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/result"
+          node tools/prepare-fork-update.js prepare "$GITHUB_WORKSPACE" "$RUNNER_TEMP/candidate" "$SOURCE" "$VERSION" "$GITHUB_REPOSITORY"
+          cp "$RUNNER_TEMP/candidate/com.github.pbalazaar.homeplus.update.json" "$RUNNER_TEMP/result/"
+          if [ -f "$RUNNER_TEMP/candidate/update-info-build.json" ]; then
+            echo 'candidate=true' >> "$GITHUB_OUTPUT"
+            tar --exclude=.git -cf "$RUNNER_TEMP/candidate.tar" -C "$RUNNER_TEMP/candidate" .
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fork-result
+          path: ${{ runner.temp }}/result/*.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: steps.prepare.outputs.candidate == 'true'
+        with:
+          name: fork-candidate
+          path: ${{ runner.temp }}/candidate.tar
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.candidate == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-candidate
+          path: .homeplus-candidate
+      - name: Unpack isolated candidate
+        run: tar -xf .homeplus-candidate/candidate.tar
+      - name: Cache the webOS toolchain
+        id: sdk-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: /home/runner/toolchain
+          key: fork-webos-sdk-${{ env.SDK_RELEASE }}-x86_64-${{ hashFiles('docker/toolchain.sha256') }}
+      - name: Fetch and verify the webOS toolchain
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/$SDK_FILE" "https://github.com/openlgtv/buildroot-nc4/releases/download/${SDK_RELEASE}/${SDK_FILE}"
+          (cd "$RUNNER_TEMP" && grep " $SDK_FILE\$" "$GITHUB_WORKSPACE/docker/toolchain.sha256" | sha256sum -c -)
+          mkdir -p /home/runner/toolchain
+          tar xzf "$RUNNER_TEMP/$SDK_FILE" -C /home/runner/toolchain
+          rm "$RUNNER_TEMP/$SDK_FILE"
+      - name: Point the toolchain at its location
+        run: "$WEBOS_SDK/relocate-sdk.sh"
+      - name: Build the fork package
+        run: HOMEPLUS_UPDATE_INFO="$GITHUB_WORKSPACE/update-info-build.json" tools/build-release.sh
+      - name: Check the fork package
+        run: node tools/check-package.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fork-ipk
+          path: |
+            dist/*.ipk
+            dist/*.manifest.json
+
+  service:
+    needs: prepare
+    if: needs.prepare.outputs.candidate == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-candidate
+          path: .homeplus-candidate
+      - run: tar -xf .homeplus-candidate/candidate.tar
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Install service test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev zlib1g-dev pkg-config
+      - name: Service tests
+        run: tools/test.sh service
+
+  launcher:
+    needs: prepare
+    if: needs.prepare.outputs.candidate == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-candidate
+          path: .homeplus-candidate
+      - run: tar -xf .homeplus-candidate/candidate.tar
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Install preview test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libsdl2-dev libssl-dev zlib1g-dev pkg-config xvfb xauth libgles2 libegl1 libgl1-mesa-dri fonts-droid-fallback python3-pil qmlscene qml-module-qtquick2 qml-module-qtgraphicaleffects qml-module-qtmultimedia
+      - name: Launcher tests
+        run: tools/test.sh native
+      - name: Control Center QML tests
+        run: tools/test.sh qml
+
+  compatibility:
+    needs: build
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-ipk
+          path: dist
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ${{ env.VERIFY_DIR }}
+          key: fork-webosbrew-verify-${{ env.VERIFY_REV }}
+      - name: Build compatibility checker
+        run: |
+          [ -x "$VERIFY_DIR/bin/webosbrew-ipk-verify" ] && exit 0
+          rm -rf "$VERIFY_DIR"
+          git init -q "$VERIFY_DIR" && cd "$VERIFY_DIR"
+          git fetch -q --depth 1 https://github.com/webosbrew/dev-toolbox-cli "$VERIFY_REV"
+          git checkout -q FETCH_HEAD
+          cargo build --release --locked -p ipk-verify
+          mkdir bin && mv target/release/webosbrew-ipk-verify bin/ && rm -rf target .git
+      - name: Check package against LG firmware
+        run: |
+          "$VERIFY_DIR/bin/webosbrew-ipk-verify" --fw-releases "$VERIFY_FW" --format markdown --output "$RUNNER_TEMP/compatibility.md" dist/*.ipk
+          status=$?
+          cat "$RUNNER_TEMP/compatibility.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $status
+        shell: bash {0}
+
+  result:
+    needs: [prepare, build, service, launcher, compatibility]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-result
+          path: result
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: needs.build.result == 'success'
+        with:
+          name: fork-ipk
+          path: dist
+      - name: Finalise checked result metadata
+        env:
+          CHECK_RESULTS: build=${{ needs.build.result }},service=${{ needs.service.result }},launcher=${{ needs.launcher.result }},compatibility=${{ needs.compatibility.result }}
+          CHECKS_PASSED: ${{ needs.build.result == 'success' && needs.service.result == 'success' && needs.launcher.result == 'success' && needs.compatibility.result == 'success' }}
+          EXPECT_SOURCE: ${{ needs.prepare.outputs.source }}
+          EXPECT_VERSION: ${{ needs.prepare.outputs.version }}
+        run: node tools/publish-fork-update.js finalise "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/result/com.github.pbalazaar.homeplus.update.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fork-checked-result
+          path: result/*
+      - name: Publish checked result and immutable package
+        if: ${{ github.event_name == 'schedule' || inputs.dry_run == false }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECT_SOURCE: ${{ needs.prepare.outputs.source }}
+          EXPECT_VERSION: ${{ needs.prepare.outputs.version }}
+        run: node tools/publish-fork-update.js publish "$GITHUB_WORKSPACE" "$GITHUB_WORKSPACE/result/com.github.pbalazaar.homeplus.update.json"

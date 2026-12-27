@@ -1,5 +1,5 @@
 /* Home+ native service: Homebrew Channel release checks and notices.
- * Never downloads or installs packages: notices direct the owner to Homebrew Channel. */
+ * A verified fork release requires separate confirmation before installation. */
 #ifndef HOMEPLUS_SVC_UPDATES_H
 #define HOMEPLUS_SVC_UPDATES_H
 
@@ -24,6 +24,7 @@ typedef void (*UpdatesFetchDoneCb)(int ok, const char *id, const char *version,
 typedef struct {
     Loop *loop;
     WorkPool *work;            /* required unless fetch_release is provided */
+    const char *app_dir, *service_dir; /* installed package roots, or NULL for notices only */
     const char *version;       /* current Home+ version; NULL -> HOMEPLUS_VERSION */
     int64_t startup_delay_ms;  /* <0 -> env HOMEPLUS_UPDATES_STARTUP_MS or 30000 ms */
     /* Optional injectable hooks (NULL -> production defaults) */
@@ -57,15 +58,16 @@ int updates_fetch_release_sync(const char *url_override, WorkTask *task,
 
 Updates *updates_new(const UpdatesOpts *opts);
 void updates_start(Updates *u);
+int updates_installing(const Updates *u);
 void updates_close(Updates *u);
 void updates_free(Updates *u);
 
 /* Returns fresh JSON snapshot (re-translated on every call in the active language):
  * { returnValue, currentVersion, upstreamVersion, phase, automatic, prompt,
- *   ignoredVersion, title, summary, message }. */
+ *   ignoredVersion, title, summary, message, canInstallPreserved, confirmation }. */
 cJSON *updates_state_json(Updates *u);
 
-/* Handles POST /api/updates ({ action: "automatic"|"check"|"keep", ... }).
+/* Handles POST /api/updates ({ action: "automatic"|"check"|"keep"|"installPreserved", ... }).
  * Returns fresh state cJSON on success, or NULL on error (setting *out_err; caller frees). */
 cJSON *updates_act(Updates *u, const cJSON *body, LangProblem **out_err);
 

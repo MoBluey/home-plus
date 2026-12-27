@@ -527,7 +527,10 @@ void parts_new(void)
     S.youtube = youtube_new(&(YouTubeOpts){ .loop = S.loop, .work = S.work, .emit = on_emit });
     S.tmdb = tmdb_new(&(TmdbOpts){ .loop = S.loop, .work = S.work, .tv_region = tv_region });
     S.artwork = artwork_fallback_new(S.loop, S.work);
-    S.recommendations = recommendations_new(&(RecommendationsOpts){ .loop = S.loop, .tmdb = S.tmdb, .artwork_fallback = S.artwork });
+    S.recommendations = recommendations_new(&(RecommendationsOpts){
+        .loop = S.loop, .work = S.work, .tmdb = S.tmdb, .artwork_fallback = S.artwork,
+        .region = tv_region,
+    });
     S.jellyfin = jellyfin_new(S.loop, S.work, NULL);
     S.plex = plex_new(S.loop, S.work, NULL);
     S.emby = emby_new(S.loop, S.work, NULL);
@@ -555,7 +558,8 @@ void parts_new(void)
         .emit = on_emit, .clear_wake = clear_wake, .is_uninstalling = is_uninstalling, .get_last_foreground = in_front,
         .quick_settings = lg_quick_settings, .input_picker = lg_input_picker,
     });
-    S.updates = updates_new(&(UpdatesOpts){ .loop = S.loop, .work = S.work, .startup_delay_ms = -1, .on_checked = release_checked });
+    S.updates = updates_new(&(UpdatesOpts){ .app_dir = S.app_dir, .service_dir = S.service_dir,
+                                           .loop = S.loop, .work = S.work, .startup_delay_ms = -1, .on_checked = release_checked });
     S.settings = settings_new(&(SettingsOpts){
         .read_config = settings_config, .set_prefs = settings_set_prefs, .accounts = settings_accounts, .elevated = settings_elevated,
         .language = settings_language, .updates_state = settings_updates, .wallpaper = settings_wallpaper,

@@ -2,13 +2,14 @@
 // produce the same packages.
 // An .ipk is an `ar` archive of: debian-binary, control.tar.gz, data.tar.gz.
 //   node tools/build.mjs   -> dist/com.github.pbalazaar.homeplus_<version>_all.ipk: the launcher
-//                             with its service and boot script (one package, as the Homebrew Channel
-//                             lists one). Run `make -C native webos` and `make -C service webos` first.
+//                             with its native service and boot script (one package, as the Homebrew
+//                             Channel lists one). Run `make -C native webos` and `make -C service webos` first.
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import url from 'node:url';
 import zlib from 'node:zlib';
+import provenance from './update-provenance.js';
 
 const root = path.dirname(path.dirname(url.fileURLToPath(import.meta.url)));
 const dist = path.join(root, 'dist');
@@ -82,7 +83,7 @@ function tarGz(dir, executable = new Set()) {
 
 // stage(appDir) fills the data tree; services lists service ids for packageinfo; executable lists
 // the programs in it (paths in the data tree).
-function buildPackage({ appinfo, stage: fill, services = [], executable = [] }) {
+function buildPackage({ appinfo, stage: fill, finalise, services = [], executable = [] }) {
   const { id, version } = appinfo;
   const build = path.join(root, 'build', id);
   const data = path.join(build, 'data');
@@ -98,6 +99,7 @@ function buildPackage({ appinfo, stage: fill, services = [], executable = [] }) 
     app: id, id, loc_name: appinfo.title, package_format_version: 2,
     vendor: appinfo.vendor || 'unknown', version, ...(services.length ? { services } : {})
   }, null, 2));
+  if (finalise) finalise(appDir, data, pkgDir);
 
   fs.mkdirSync(ctrl, { recursive: true });
   fs.writeFileSync(path.join(ctrl, 'control'), [
@@ -127,6 +129,11 @@ const built = (dir, name) => { // a program for the TV
 };
 const bin = built('native', 'homeplus'), svcBins = [svc.executable, 'homeplus-key'].map((f) => built('service', f));
 const shipped = (src) => !path.basename(src).startsWith('.'); // (never hidden files: .DS_Store)
+const updateInfo = provenance.validate(process.env.HOMEPLUS_UPDATE_INFO ?
+  JSON.parse(fs.readFileSync(process.env.HOMEPLUS_UPDATE_INFO, 'utf8')) : provenance.capture(root));
+if (updateInfo.upstream.version !== null && updateInfo.upstream.version !== appinfo.version) {
+  throw new Error(`update provenance version ${updateInfo.upstream.version} differs from appinfo ${appinfo.version}`);
+}
 const ipk = buildPackage({
   appinfo,
   services: [svc.id],
@@ -159,6 +166,11 @@ const ipk = buildPackage({
     for (const f of ['services.json', 'cacert.pem']) {
       fs.copyFileSync(path.join(root, 'service', f), path.join(svcDir, f));
     }
+  },
+  finalise(appDir, data, packageDir) {
+    const serviceDir = path.join(data, 'usr/palm/services', svc.id);
+    updateInfo.fileHashes = provenance.inventory(appDir, serviceDir, packageDir);
+    fs.writeFileSync(path.join(appDir, 'update-info.json'), JSON.stringify(updateInfo, null, 2) + '\n');
   }
 });
 

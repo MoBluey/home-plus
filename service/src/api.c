@@ -168,6 +168,10 @@ static void updates(HttpReq *req, const cJSON *body)
         refuse(req, 405, "Method not allowed");
         return;
     }
+    if (body && !strcmp(js_str(body, "action"), "installPreserved") && home_setup_busy(S.home)) {
+        refuse(req, 409, tr("A Home change is already in progress"));
+        return;
+    }
     cJSON *state = body ? updates_act(S.updates, body, &err) : updates_state_json(S.updates);
     if (state) reply(req, 200, state);
     else fail(req, err);
@@ -314,6 +318,10 @@ static void on_uninstalled(int ok, cJSON *steps, const LangProblem *why, void *c
 
 static void uninstall(HttpReq *req, const cJSON *body)
 {
+    if (updates_installing(S.updates)) {
+        refuse(req, 409, tr("An update is already active"));
+        return;
+    }
     home_uninstall(S.home, on_uninstalled, later(req));
 }
 
@@ -879,6 +887,7 @@ static void status(HttpReq *req)
     cJSON_AddBoolToObject(o, "bootScript", home_boot_script_exists(S.home));
     cJSON_AddBoolToObject(o, "homeAsked", js_yes(js_get(cfg, "homeAsked")));
     cJSON_AddStringToObject(o, "homeMode", home_mode(S.home, cfg));
+    cJSON_AddBoolToObject(o, "homeSetupBusy", home_setup_busy(S.home));
     cJSON_AddBoolToObject(o, "onboarded", home_onboarded(cfg));
     cJSON_AddBoolToObject(o, "tmdbConfigured", js_yes(js_get(cfg, "tmdbKey")));
     cJSON_AddStringToObject(o, "language", lang_tag()); /* (before the launcher asks for anything else: what it shows next is in it) */

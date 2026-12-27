@@ -1257,6 +1257,24 @@ static void test_release_news(void)
     check(ASKED(), "till it's back");
 #undef ASKED
     answer(TAG_UPDATES, 0, asked.generation, 200, idle);
+
+    static const char custom[] = "{\"returnValue\":true,\"phase\":\"ready\",\"upstreamVersion\":\"9.1.0\","
+                                 "\"canInstallPreserved\":true,\"confirmation\":\"one-time\"}";
+    answer(TAG_UPDATE_ACTION, 0, 0, 200, custom);
+    updates_open(0);
+    check(S.sheet.n == 4 && S.sheet.it[0].act == ACT_UPDATE_KEEP &&
+          S.sheet.it[1].act == ACT_UPDATE_INSTALL && S.sheet.it[2].act == ACT_UPDATE_OPEN,
+          "keep is first and a custom update is separate from opening the store");
+    int before = posts_sent;
+    S.away = 1;
+    updates_action(ACT_UPDATE_INSTALL, 0);
+    check(posts_sent == before, "a hidden notice cannot approve a download");
+    S.away = 0;
+    updates_action(ACT_UPDATE_INSTALL, 0);
+    updates_action(ACT_UPDATE_INSTALL, 0);
+    check(posts_sent == before + 1 && strstr(posted, "installPreserved") && strstr(posted, "one-time") &&
+          strstr(posted, "9.1.0"), "one explicit approval for exactly the displayed build");
+    answer(TAG_UPDATE_ACTION, 0, 0, 200, idle);
     reset();
 }
 

@@ -196,7 +196,7 @@ case "${HOMEPLUS_PREVIEW_SCENE:-}" in
     service HOMEPLUS_PREVIEW=1 HOMEPLUS_PREVIEW_UPDATES=ready HOMEPLUS_PREVIEW_UPDATE_LOG="$UPDATE_LOG" HOMEPLUS_PREVIEW_LUNA_LOG="$LUNA_LOG"
     shot updates-about "UODDDDRODDDDDDDO" 5600
     shot updates-ready "UODDDDRODDDDDDDOO" 6500
-    shot updates-channel "UODDDDRODDDDDDDOO.......O" 7600
+    shot updates-channel "UODDDDRODDDDDDDOO.......DO" 7600
     node - "$UPDATE_LOG" "$LUNA_LOG" <<'JS'
 const fs = require('fs'), assert = require('assert');
 const lines = (file) => fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
